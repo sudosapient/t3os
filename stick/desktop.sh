@@ -58,7 +58,8 @@ COPYFILE_DISABLE=1 tar -C "$here/root" -cf - \
 r 'sudo tee /usr/local/bin/t3os-doctor >/dev/null && sudo chmod 755 /usr/local/bin/t3os-doctor' <"$here/../bin/t3os-doctor"
 r 'sudo /usr/local/sbin/t3os-desktop-setup --enable-services >/dev/null'
 # Sandboxes need unprivileged user namespaces (see 90-t3os.conf).
-r 'sudo sysctl --system >/dev/null'
+# In a container, the host sets them.
+r 'systemd-detect-virt --container --quiet || sudo sysctl --system >/dev/null'
 # Again: an agent may have opened a screen during setup. Both restarts below
 # delete live screens.
 idle

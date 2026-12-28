@@ -72,7 +72,8 @@ class FileTests(unittest.TestCase):
                 found = re.findall(r"github(?:usercontent)?\.com[/:](?:repos/)?([\w-]+)/t3os\b", path.read_text(errors="ignore"))
                 if found:
                     owners[str(name)] = set(found)
-        self.assertEqual({name: who for name, who in owners.items() if who != {"pingdotgg"}}, {})
+        # Only this fork has lxc.sh, so only its guide downloads from the fork.
+        self.assertEqual({name: who for name, who in owners.items() if who != {"pingdotgg"}}, {"docs/lxc.md": {"sudosapient"}})
         for name in ("README.md", "bin/t3os-doctor", "stick/root/usr/local/bin/t3os"):
             self.assertIn(name, owners)
 
