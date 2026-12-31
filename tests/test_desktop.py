@@ -137,6 +137,16 @@ class DesktopTests(unittest.TestCase):
                 labels = [i.get("label") for i in ET.fromstring(out.getvalue()).iter("item")]
                 self.assertEqual(labels, [first, "Browser", "Terminal"])
 
+    @unittest.skipIf(sys.version_info < (3, 10), "t3os-space runs only on the box, which has Python 3.14")
+    def test_the_menu_works_without_the_folder_of_the_screens(self):
+        space = load_space()
+        with tempfile.TemporaryDirectory() as tmp, io.StringIO() as out, redirect_stdout(out), \
+                mock.patch.object(sys, "argv", ["t3os-space", "menu"]), \
+                mock.patch.object(space, "DIR", f"{tmp}/t3os-spaces"):
+            space.main()  # own_dir stops with SystemExit, not OSError
+            labels = [i.get("label") for i in ET.fromstring(out.getvalue()).iter("item")]
+        self.assertEqual(labels, ["None right now", "Browser", "Terminal"])
+
     def test_chrome_fills_the_screen_unless_the_caller_sets_a_size(self):
         script = (ROOT / "usr/local/bin/google-chrome").read_text().replace("exec /usr/bin/google-chrome-stable", "echo")
         def run(*args, display=":101"):
@@ -179,7 +189,7 @@ systemctl() {
                     (root / folder).mkdir(parents=True)
                 (root / "etc/xdg/openbox/rc.xml").touch()
                 (root / "etc/t3os/settings").touch()
-                (root / "etc/t3os/AGENTS.md").write_text("notes")
+                (root / "etc/t3os/AGENTS.md").write_text("notes \U0001F6A8", encoding="utf-8")
                 shutil.copy(ROOT / "usr/local/lib/t3os/packages.sh", root)
                 (root / "setup").write_text(mocks + setup)
                 user = root / "etc/systemd/user"
@@ -208,24 +218,41 @@ systemctl() {
                 self.assertEqual({link.name for link in wants.iterdir()}, enabled)
                 if off == units[2:]:
                     self.assertEqual(os.readlink(user / units[-1]), "/dev/null")
-                self.assertIn("notes", (root / "etc/codex/managed_config.toml").read_text())
+                self.assertIn("notes \U0001F6A8", (root / "etc/codex/managed_config.toml").read_text(encoding="utf-8"))
 
     def test_setup_does_not_take_our_chrome_wrapper_for_chrome(self):
         setup = (ROOT / "usr/local/sbin/t3os-desktop-setup").read_text()
         self.assertNotRegex(setup, r"command -v google-chrome\b(?!-stable)")
 
+    def test_openbox_has_no_keys_for_programs_that_t3os_does_not_install(self):
+        setup = (ROOT / "usr/local/sbin/t3os-desktop-setup").read_text()
+        command = re.search(r"^sed -e .*?(?= /etc/xdg/openbox/rc\.xml >)", setup, re.M | re.S).group()
+        keys = {"A-F4": "", "A-Print": "scrot -s", "A-Tab": "", "W-e": "kfmclient openProfile", "Print": "scrot"}
+        ubuntu = "".join(f'<keybind key="{key}">\n<action name="Execute"><command>{program}</command></action>\n</keybind>\n'
+                         for key, program in keys.items())
+        config = subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True,
+                                input=f"<openbox_config>\n<keyboard>\n{ubuntu}</keyboard>\n</openbox_config>\n").stdout
+        self.assertEqual([key.get("key") for key in ET.fromstring(config).iter("keybind")], ["A-F4", "A-Tab", "W-a"])
+
+    def test_openbox_does_not_bind_its_shortcuts_again_when_text_changes_the_keyboard(self):
+        setup = (ROOT / "usr/local/sbin/t3os-desktop-setup").read_text()
+        command = re.search(r"^sed -e .*?(?= /etc/xdg/openbox/rc\.xml >)", setup, re.M | re.S).group()
+        config = subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True,
+                                input="<openbox_config>\n<keyboard>\n</keyboard>\n</openbox_config>\n").stdout
+        self.assertEqual(ET.fromstring(config).findtext("keyboard/rebindOnMappingNotify"), "no")
+
     def test_the_login_screen_has_plain_lines_for_programs(self):
         script = (ROOT / "usr/local/lib/t3os/console").read_text()
         with tempfile.TemporaryDirectory() as tmp:
-            script = script.replace("/etc/issue", f"{tmp}/issue") \
+            script = script.replace("/etc/issue.d", f"{tmp}/issue.d") \
                 .replace("/usr/local/lib/t3os/release", "echo 'Alpha Release 0.0.1 (abcdef0)'")
             subprocess.run(["bash", "-c", script, "console", "ready: ssh a@b", "installing x"], check=True)
-            issue = Path(tmp, "issue").read_text()
+            issue = Path(tmp, "issue.d/t3os.issue").read_text()
             bars = {}
             for status in ("installing x", "waiting for internet (Wi-Fi or Ethernet)", r"codex failed, retrying in 20 s: a\nb",
                            "waiting for internet: no network card found.", "dev tools incomplete (see x): ssh a@b"):
                 subprocess.run(["bash", "-c", script, "console", status, "one", "two"], check=True)
-                shown = Path(tmp, "issue").read_text()
+                shown = Path(tmp, "issue.d/t3os.issue").read_text()
                 bars[status] = re.search(r"\x1b\[\d+;(\d+)m  (\S.*?) +\x1b", shown).groups()
                 self.assertIn("  t3os: " + status.replace("\\", "\\\\") + "\n", shown)  # agetty reads \n
         self.assertEqual(re.findall(r"^t3os .*$", issue, re.M), ["t3os Alpha Release 0.0.1 (abcdef0)"])
@@ -266,7 +293,8 @@ class SpaceDaemonTests(unittest.TestCase):
                                     time=mock.DEFAULT, keep_awake=mock.DEFAULT, on_display=mock.DEFAULT)
         self.mocks = mocks.start()
         self.mocks["on_display"].return_value = {}
-        self.mocks["subprocess"].run.return_value.stdout = ""
+        self.mocks["subprocess"].run.return_value = mock.Mock(stdout="", returncode=0)
+        self.mocks["subprocess"].TimeoutExpired = subprocess.TimeoutExpired
         self.addCleanup(mocks.stop)
 
     def only(self, numbers: int) -> None:
@@ -290,6 +318,47 @@ class SpaceDaemonTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "busy"):
                 spaces.create("Claude", "session")
         self.assertEqual(spaces.live, {})
+
+    def test_the_socket_file_of_a_killed_x_server_does_not_block_its_number(self):
+        self.only(1)
+        path = Path(self.space.x_socket(1))
+        with socket.socket(socket.AF_UNIX) as x:
+            x.bind(str(path))
+            x.listen()
+            self.assertTrue(self.space.taken(1))
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):  # another account's
+            self.assertTrue(self.space.taken(1))
+        with mock.patch.object(self.space.os, "remove", side_effect=PermissionError):
+            self.assertTrue(self.space.taken(1))
+        self.assertTrue(path.exists())
+        self.assertFalse(self.space.taken(1))
+        self.assertFalse(path.exists())
+
+    def test_only_a_socket_file_is_removed_for_a_new_screen(self):
+        self.only(1)
+        path = Path(self.space.x_socket(1))
+        path.write_text("a file")
+        self.assertTrue(self.space.taken(1))
+        self.assertEqual(path.read_text(), "a file")
+        path.unlink()
+        path.symlink_to(self.home / "gone")
+        self.assertTrue(self.space.taken(1))
+        self.assertTrue(path.is_symlink())
+
+    @unittest.skipUnless(sys.platform == "linux", "abstract sockets")
+    def test_an_x_server_cannot_start_while_its_old_socket_file_is_removed(self):
+        self.only(1)
+        path = self.space.x_socket(1)
+        with socket.socket(socket.AF_UNIX) as x:
+            x.bind(path)
+
+        def remove(file):
+            with socket.socket(socket.AF_UNIX) as x, self.assertRaises(OSError):
+                x.bind("\0" + path)  # what each X server does first
+            os.unlink(file)
+        with mock.patch.object(self.space.os, "remove", side_effect=remove) as removed:
+            self.assertFalse(self.space.taken(1))
+        removed.assert_called_once()
 
     def test_a_viewer_cannot_resize_the_screen_of_an_agent(self):
         self.space.Spaces().create("Claude")
@@ -335,18 +404,26 @@ class SpaceDaemonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "all 3 spaces"):
             spaces.create("f")
 
+    def test_two_screens_never_save_downloads_in_the_same_folder(self):
+        spaces, folders = self.space.Spaces(), set()
+        for n in (spaces.create("Claude"), spaces.create("Codex")):
+            preferences = self.home / f".cache/t3os/spaces/{n}/chrome/Default/Preferences"
+            folders.add(json.loads(preferences.read_text())["download"]["default_directory"])
+            self.assertEqual(preferences.parents[2].stat().st_mode & 0o777, 0o700)
+        self.assertEqual(folders, {f"{self.home}/Downloads/screen-{n}" for n in (1, 2)})
+
     def test_a_new_screen_never_gets_the_files_of_an_old_one(self):
         self.only(1)  # so the next screen must get the old number
         spaces = self.space.Spaces()
         n = spaces.create("Claude")
         folder = self.home / f".cache/t3os/spaces/{n}"
-        (folder / "chrome").mkdir()
+        (folder / "chrome/old").touch()
         with mock.patch.object(self.space.shutil, "rmtree"):  # as when a file cannot be deleted
             spaces.destroy(n)
             with self.assertRaises(RuntimeError):
                 spaces.create("Codex")
         self.assertEqual(spaces.create("Codex"), n)
-        self.assertEqual(list(folder.iterdir()), [])
+        self.assertFalse((folder / "chrome/old").exists())
 
     def test_closing_an_old_screen_keeps_the_new_one_of_the_same_session(self):
         spaces = self.space.Spaces()
@@ -370,6 +447,25 @@ class SpaceDaemonTests(unittest.TestCase):
         app, own = (call.args[0] for call in run.call_args_list)
         self.assertIn("--property=ExitType=cgroup", app[:app.index("--")])
         self.assertNotIn("--property=ExitType=cgroup", own)
+
+    def test_the_window_manager_and_the_bar_stop_before_the_x_server(self):
+        in_space, run = load_space().in_space, self.mocks["subprocess"].run
+        in_space.__globals__["subprocess"] = self.mocks["subprocess"]
+        self.mocks["in_space"].side_effect = in_space
+        n = self.space.Spaces().create("Claude")
+        options = {}
+        for call in run.call_args_list:
+            argv = call.args[0]
+            if argv[0] == "systemd-run":
+                end = argv.index("--")
+                options[os.path.basename(argv[end + 1])] = argv[:end]
+        self.assertEqual(set(options), {"Xvnc", "openbox", "panel"})
+        x_units = [arg.split("=", 1)[1] for arg in options["Xvnc"] if arg.startswith("--unit=")]
+        self.assertEqual(len(x_units), 1)
+        self.assertRegex(x_units[0], rf"^t3os-space-{n}-x-[0-9a-f]{{8}}\.service$")
+        # systemd stops units in the reverse order of After=.
+        for client in ("openbox", "panel"):
+            self.assertIn(f"--property=After={x_units[0]}", options[client])
 
     def test_a_screen_waits_for_its_session_and_for_no_other(self):
         space, spaces, killed, shell = self.space, self.space.SPACES, set(), self.by_key / "login"
@@ -432,37 +528,285 @@ class SpaceDaemonTests(unittest.TestCase):
             self.assertEqual(spaces.create("first"), 2)
         self.assertEqual(spaces.create("second"), 1)
 
-    def test_the_tailnet_gets_the_open_screens_and_no_others(self):
-        shared = {"5911": {"TCPForward": "localhost:5911"},  # from a daemon that crashed
-                  "5912": {"TCPForward": "localhost:5912"},  # a program of the user
-                  "5913": {"TCPForward": "192.0.2.2:80"}, "5999": {"TCPForward": "localhost:5999"}}
-        works = True
+    def serve(self, forwards: dict) -> list:
+        """A Tailscale with these forwards. Like the real one, it replaces and removes the forwards
+        of others too. While the returned list is not empty, no change works. With "NoState" in it,
+        Tailscale starts, and says that there are no forwards."""
+        broken = []
 
         def run(cmd, **_):
             out = ""
-            if cmd[:3] == ["tailscale", "serve", "status"]:
-                out = json.dumps({"TCP": shared} if shared else None)
-            elif cmd[0] == "tailscale" and works:
-                if cmd[-1] == "off":
-                    del shared[cmd[2].removeprefix("--tcp=")]
-                else:
-                    shared[cmd[4]] = {"TCPForward": cmd[5].removeprefix("tcp://")}
-            return mock.Mock(stdout=out)
+            if cmd[:2] == ["tailscale", "status"]:
+                out = json.dumps({"BackendState": "NoState" if "NoState" in broken else "Running"})
+            elif cmd[:3] == ["tailscale", "serve", "status"]:
+                out = json.dumps({"TCP": forwards} if forwards and "NoState" not in broken else {})
+            elif cmd[0] == "tailscale" and broken:
+                raise subprocess.CalledProcessError(1, cmd)
+            elif cmd[0] == "tailscale" and cmd[-1] == "off":
+                del forwards[cmd[2].removeprefix("--tcp=")]
+            elif cmd[0] == "tailscale":
+                forwards[cmd[4]] = {"TCPForward": cmd[5].removeprefix("tcp://")}
+            return mock.Mock(stdout=out, returncode=0)
 
         self.mocks["subprocess"].run.side_effect = run
-        spaces = self.space.Spaces()
-        self.space.listens = lambda n: n == 2
-        spaces.share()
-        self.assertEqual(list(shared), ["5912", "5913", "5999"])
-        shared.clear()
         self.space.listens = lambda n: False
+        return broken
+
+    def share(self, spaces, passes: int = 1) -> tuple:
+        """Runs the thread that shares. Returns how long it wants to wait at the end, and its log."""
+        waits = [False] * (passes - 1) + [KeyboardInterrupt]
+        with mock.patch.object(spaces.changed, "wait", side_effect=waits) as wait, \
+                mock.patch("sys.stderr", io.StringIO()) as log, self.assertRaises(KeyboardInterrupt):
+            spaces.keep_shared()
+        return wait.call_args[0][0], log.getvalue()
+
+    def test_the_tailnet_gets_the_open_screens_and_no_others(self):
+        forwards = {}
+        broken = self.serve(forwards)
+        spaces = self.space.Spaces()
         first, second = spaces.create("Claude"), spaces.create("Codex")
-        self.assertEqual(sorted(shared), [str(self.space.port(n)) for n in (first, second)])
-        works = False
+        self.share(spaces)
+        self.assertEqual(sorted(forwards), [str(self.space.port(n)) for n in (first, second)])
+        broken.append(True)
         spaces.destroy(first)
-        works = True
-        spaces.destroy(second)  # also does what failed for the first
-        self.assertEqual(shared, {})
+        self.share(spaces)
+        broken.clear()
+        spaces.destroy(second)
+        self.share(spaces)  # also does what failed for the first
+        self.assertEqual(forwards, {})
+        spaces.create("Claude")
+        self.share(spaces)
+        self.assertEqual(len(forwards), 1)
+        self.share(self.space.Spaces())  # a new daemon, after a crash
+        self.assertEqual(forwards, {})
+
+    def test_the_daemon_remembers_its_forwards_while_tailscale_starts(self):
+        forwards = {}
+        broken = self.serve(forwards)
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        self.share(spaces)
+        self.assertEqual(len(forwards), 1)
+        spaces = self.space.Spaces()  # after a restart of the PC
+        broken.append("NoState")
+        self.share(spaces)
+        broken.clear()
+        self.share(spaces)
+        self.assertEqual(forwards, {})
+
+    def test_the_record_is_on_the_disk_before_tailscale_makes_the_forward(self):
+        forwards = {}
+        self.serve(forwards)
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        with mock.patch.object(self.space.os, "fsync", side_effect=lambda _: self.assertEqual(forwards, {})) as fsync:
+            self.share(spaces)
+        fsync.assert_called_once()
+        self.assertEqual(len(forwards), 1)
+
+    def test_forwards_that_the_daemon_did_not_make_stay(self):
+        users = {"5911": {"TCPForward": "localhost:8080"},
+                 "5912": {"TCPForward": "localhost:5912"},  # the same as for a screen
+                 "5913": {"TCPForward": "localhost:5913", "TerminateTLS": "box.example.ts.net"},
+                 "5914": {"HTTPS": True}, "5999": {"TCPForward": "localhost:5999"}}
+        forwards = dict(users)
+        self.serve(forwards)
+        spaces = self.space.Spaces()
+        self.share(spaces)
+        self.assertEqual(forwards, users)
+        screens = [spaces.create("Claude") for _ in range(5)]
+        self.share(spaces)
+        self.assertEqual(forwards, {**users, "5915": {"TCPForward": "localhost:5915"}})
+        forwards["5915"] = users["5915"] = {"TCPForward": "localhost:3000"}  # the user takes over a port
+        for n in screens:
+            spaces.destroy(n)
+        self.share(spaces)
+        self.assertEqual(forwards, users)
+        # The daemon forgot that it once used this port.
+        forwards["5915"] = {"TCPForward": "localhost:5915"}
+        self.share(spaces)
+        self.assertIn("5915", forwards)
+
+    def test_a_forward_that_the_user_makes_after_an_error_stays(self):
+        run = self.mocks["subprocess"].run
+        for error in ("refused", "no process", "disk"):
+            forwards = {}
+            broken = self.serve(forwards)
+            serve = run.side_effect
+
+            def no_process(cmd, **_):
+                if "--bg" in cmd:
+                    raise BlockingIOError
+                return serve(cmd)
+
+            with self.subTest(error=error):
+                spaces = self.space.Spaces()
+                n = spaces.create("Claude")
+                if error == "refused":
+                    broken.append(True)
+                if error == "no process":
+                    run.side_effect = no_process
+                with mock.patch.object(self.space.os, "fsync", side_effect=OSError if error == "disk" else None):
+                    self.assertEqual(self.share(spaces)[0], 1)
+                run.side_effect = serve
+                broken.clear()
+                forwards["5911"] = {"TCPForward": "localhost:5911"}
+                spaces.destroy(n)
+                self.share(spaces)
+                self.assertIn("5911", forwards)
+
+    def test_a_forward_that_tailscale_made_too_slowly_goes_with_its_screen(self):
+        forwards = {}
+        self.serve(forwards)
+        run = self.mocks["subprocess"].run
+        serve = run.side_effect
+
+        def slow(cmd, **_):
+            result = serve(cmd)
+            if "--bg" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 5)
+            return result
+
+        run.side_effect = slow
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        self.assertEqual(self.share(spaces)[0], 1)
+        self.assertEqual(len(forwards), 1)
+        spaces.destroy(1)
+        self.share(spaces)
+        self.assertEqual(forwards, {})
+
+    def test_a_forward_that_the_user_makes_during_the_changes_stays(self):
+        forwards, users = {}, {"TCPForward": "localhost:3000"}
+        self.serve(forwards)
+        run = self.mocks["subprocess"].run
+        serve = run.side_effect
+
+        def user(cmd, **_):
+            if "5911" in cmd:
+                forwards["5912"] = users
+            return serve(cmd)
+
+        run.side_effect = user
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        spaces.create("Codex")
+        self.share(spaces)
+        self.assertEqual(forwards, {"5911": {"TCPForward": "localhost:5911"}, "5912": users})
+
+    def test_the_log_says_once_why_tailscale_did_not_share_a_screen(self):
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        run = self.mocks["subprocess"].run
+        refused = subprocess.CalledProcessError(1, ["tailscale", "status"], stderr="box.example.ts.net")
+        for result, reason in ((refused, "CalledProcessError tailscale status"),
+                               (subprocess.TimeoutExpired(["tailscale"], 5), "TimeoutExpired tailscale"),
+                               (UnicodeDecodeError("utf-8", b"box\xff", 3, 4, ""), "UnicodeDecodeError"),
+                               ("null", "TypeError"), ("{}", "KeyError"), ("box", "JSONDecodeError"),
+                               (FileNotFoundError("tailscale"), None)):
+            with self.subTest(reason=reason):
+                run.side_effect = [mock.Mock(stdout=result) if isinstance(result, str) else result] * 2
+                self.assertEqual(self.share(spaces, passes=2), (
+                    (2, f"Tailscale forwards, all: {reason}\n") if reason else (None, "")))
+        run.side_effect = [refused, FileNotFoundError("tailscale"), refused]  # and again after a pass that worked
+        self.assertEqual(len(self.share(spaces, passes=3)[1].splitlines()), 2)
+
+    def test_a_screen_without_a_record_is_not_shared(self):
+        (self.home / ".local").touch()  # so the folder for the records cannot be made
+        forwards = {}
+        self.serve(forwards)
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        self.assertEqual(self.share(spaces)[0], 1)  # it tries again
+        self.assertEqual(forwards, {})
+
+    def test_odd_output_does_not_make_a_command_fail(self):
+        (self.home / "tailscale").write_text("#!/bin/sh\nprintf '\\377' >&2\necho done\n")
+        (self.home / "tailscale").chmod(0o755)
+        with mock.patch.object(self.space, "subprocess", subprocess), \
+                mock.patch.dict(os.environ, {"PATH": f"{self.home}:{os.environ['PATH']}"}):
+            self.assertEqual(self.space.tailscale("serve"), "done\n")
+
+    def test_a_forward_that_failed_is_tried_again(self):
+        forwards, pauses = {}, []
+        broken = self.serve(forwards)
+        spaces = self.space.Spaces()
+
+        def wait(pause):  # nothing opens or closes
+            pauses.append(pause)
+            if pause is None:  # it would wait for ever
+                raise KeyboardInterrupt
+            if len(pauses) == 8:
+                broken.clear()
+            return False
+
+        for change, after in ((lambda: spaces.create("Claude"), {"5911": {"TCPForward": "localhost:5911"}}),
+                              (lambda: spaces.destroy(1), {})):
+            with self.subTest(after=after), mock.patch.object(spaces.changed, "wait", wait), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                change()
+                broken.append("NoState" if after else True)
+                pauses.clear()
+                with self.assertRaises(KeyboardInterrupt):
+                    spaces.keep_shared()
+                self.assertEqual(forwards, after)
+                self.assertEqual(pauses, [1, 2, 4, 8, 16, 32, 60, 60, None])
+
+    def test_the_pauses_start_again_with_a_new_screen_and_a_new_error(self):
+        broken = self.serve({})
+        spaces = self.space.Spaces()
+        spaces.create("Claude")
+        broken.append(True)
+        pauses = []
+
+        def wait(pause):
+            pauses.append(pause)
+            if len(pauses) == 9:
+                raise KeyboardInterrupt
+            if len(pauses) == 7:  # another error, and nobody opened a screen
+                broken.append("NoState")
+            return 2 < len(pauses) < 6  # screens open or close
+
+        with mock.patch.object(spaces.changed, "wait", wait), mock.patch("sys.stderr", io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            spaces.keep_shared()
+        self.assertEqual(pauses, [1, 2, 4, 1, 1, 1, 2, 1, 2])
+
+    def test_many_screens_do_not_wait_for_each_other(self):
+        forwards = {}
+        self.serve(forwards)
+        run = self.mocks["subprocess"].run
+        spaces = self.space.Spaces()
+
+        def commands():
+            run.reset_mock()
+            pause, log = self.share(spaces)
+            return sum(call.args[0][0] == "tailscale" for call in run.call_args_list), pause, log
+
+        for _ in range(10):
+            spaces.create("Claude")
+        self.share(spaces)
+        self.assertEqual(len(forwards), 10)
+        spaces.create("Claude")
+        self.assertEqual(commands(), (3, None, ""))  # two for the forwards of Tailscale, and one makes the new one
+        run.side_effect = subprocess.TimeoutExpired(["tailscale"], 5)
+        self.assertEqual(commands(), (1, 1, "Tailscale forwards, all: TimeoutExpired tailscale\n"))
+
+    def test_no_agent_waits_for_tailscale(self):
+        forwards, opened = {}, {"5911": {"TCPForward": "localhost:5911"}}
+        self.serve(forwards)
+        spaces = self.space.Spaces()
+        spaces.changed = mock.Mock()
+        spaces.changed.wait.side_effect = KeyboardInterrupt  # ends the thread that shares
+        for change, before, after in ((lambda: spaces.create("Claude"), {}, opened),
+                                      (lambda: spaces.destroy(1), opened, {})):
+            change()
+            self.assertEqual(forwards, before)
+            spaces.changed.set.assert_called_once()
+            with self.assertRaises(KeyboardInterrupt):
+                spaces.keep_shared()
+            self.assertEqual(forwards, after)
+            spaces.changed.reset_mock()
 
     def test_the_daemon_starts_after_a_power_cut_and_forgets_only_its_old_screens(self):
         self.by_key.mkdir()
@@ -471,8 +815,11 @@ class SpaceDaemonTests(unittest.TestCase):
         (self.by_key / "waiting.4").write_text(":104\n")
         chrome = self.home / ".cache/t3os/spaces/3/chrome"
         chrome.mkdir(parents=True)
-        with mock.patch.object(self.space, "Server") as server, mock.patch.object(self.space.os, "chmod"):
+        shares = threading.Event()
+        with mock.patch.object(self.space, "Server") as server, mock.patch.object(self.space.os, "chmod"), \
+                mock.patch.object(self.space.SPACES, "keep_shared", shares.set):
             self.space.daemon()
+            self.assertTrue(shares.wait(10))
         server.return_value.__enter__.return_value.serve_forever.assert_called_once()
         # Not :101 to :140, because tests that run under xvfb-run use those too.
         self.assertCountEqual(self.mocks["sweep"].call_args_list, [mock.call(3, "session"), mock.call(4, "waiting")])
@@ -486,14 +833,15 @@ class SpaceDaemonTests(unittest.TestCase):
                     raise FileNotFoundError("tailscale")
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
 
-        self.mocks["subprocess"].TimeoutExpired = subprocess.TimeoutExpired
         self.mocks["subprocess"].run.side_effect = run
         spaces = self.space.Spaces()
         for missing in (True, False):
             with self.subTest(missing=missing):
                 n = spaces.create("Claude", "session")
+                self.share(spaces)
                 self.assertEqual((self.by_key / "session").read_text().strip(), self.space.display(n))
                 spaces.destroy(n)
+                self.share(spaces)
                 self.assertEqual(spaces.live, {})
 
 
@@ -600,14 +948,16 @@ class SilentViewerTests(unittest.TestCase):
         conn.sendall(result.to_bytes(4, "big"))
         return conn
 
-    def test_it_logs_in_shares_the_screen_and_never_asks_for_a_picture(self):
+    def test_it_shares_the_screen_accepts_resizes_and_never_asks_for_a_picture(self):
         viewer = self.start()
         conn = self.log_in(0)
-        self.assertEqual(conn.recv(1), b"\x01")
-        conn.sendall(bytes(24) + b"\x02")  # the size and name of the screen, then a bell
-        conn.settimeout(0.3)
-        with self.assertRaises(TimeoutError):
-            conn.recv(1)
+        with conn.makefile("rb") as client:
+            self.assertEqual(client.read(1), b"\x01")
+            conn.sendall(bytes(24) + b"\x02")  # the size and name of the screen, then a bell
+            self.assertEqual(client.read(8), bytes.fromhex("02000001ffffff21"))  # SetEncodings: DesktopSize
+            conn.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                client.read(1)
         conn.close()
         viewer.join(10)
         self.assertFalse(viewer.is_alive())

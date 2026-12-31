@@ -1,4 +1,5 @@
 """Run setup scripts with simulated disks, network and services."""
+import json
 import os
 import re
 import shlex
@@ -155,6 +156,19 @@ PATH=/nonexistent
             with self.subTest(system=system):
                 self.assertEqual(self.flash("eject", system=system).returncode, 0)
 
+    def test_the_check_drops_the_copy_in_memory_first(self):
+        code = (STICK / "flash.sh").read_text().split("<<'PYTHON'", 1)[1].split("\n", 1)[1].split("\nPYTHON\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ("dd", "blockdev", "cmp"):
+                Path(tmp, tool).write_text(f'#!/bin/sh\necho "{tool} $*" >>{tmp}/log\n')
+                Path(tmp, tool).chmod(0o755)
+            Path(tmp, "drive").touch()
+            result = subprocess.run([sys.executable, "-c", code, "iso", f"{tmp}/drive", "1"],
+                                    env={"PATH": f"{tmp}:/usr/bin:/bin"}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = Path(tmp, "log").read_text()
+        self.assertRegex(log, r"(?s)^dd .*blockdev --flushbufs \S+/drive\n.*cmp ")
+
     def test_finds_the_iso_that_build_made(self):
         result = self.flash("ok", built=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -180,6 +194,9 @@ netplan() {
     echo "$1"
     if [ "$1" = generate ]; then
         [ "$2" = --root-dir ] && grep -q 'long enough' "$3/etc/netplan/61-t3os-wifi.yaml"
+    elif [ "$1" = apply ]; then
+        # Netplan requests 0640 for root:systemd-network files, subject to the caller's umask.
+        python3 -c 'import os; os.close(os.open("lan.network", os.O_CREAT | os.O_WRONLY, 0o640))'
     fi
 }
 """
@@ -196,6 +213,8 @@ netplan() {
             self.assertEqual(boot("short77", False), ["generate"])
             self.assertFalse(live.exists())
             self.assertEqual(boot("long enough"), ["generate", "apply"])
+            self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(tmp, "lan.network").stat().st_mode & 0o777, 0o640)
             good = live.read_text()
             self.assertEqual(boot("long enough"), [])
             self.assertEqual(boot("short77", False), ["generate"])
@@ -208,6 +227,7 @@ netplan() {
 ip() { echo 'default via 192.0.2.1'; }
 ping() { return 1; }
 curl() { test "$https" = up; }
+timeout() { shift; "$@"; }
 tailscale() { echo "{\"BackendState\": \"${state:-Running}\"}"; }
 logger() { :; }
 systemctl() { if [ "$1" = -q ]; then [ -z "$disabled" ]; else echo "$*"; fi; }
@@ -231,6 +251,20 @@ netplan() { echo "$*"; }
             actions = "".join(check("down") for _ in range(10))
             self.assertEqual(actions.count("apply"), 4)
             self.assertNotIn("reboot", actions)
+
+    def test_a_tailscaled_that_hangs_is_restarted(self):
+        script = (STICK / "root/usr/local/sbin/net-watchdog").read_text()
+        script = script.replace("/run/net-watchdog.count", "count")
+        mocks = r"""
+ip() { echo 'default via 192.0.2.1'; }
+ping() { :; }
+timeout() { return 124; }
+tailscale() { sleep 60; }
+systemctl() { [ "$1" = -q ] || echo "$*"; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.check_output(["sh", "-c", mocks + script], cwd=tmp, text=True, timeout=10)
+        self.assertEqual(out, "restart tailscaled\n")
 
     def test_wifi_that_is_soft_blocked_gets_unblocked_at_every_boot(self):
         script = (STICK / "root/usr/local/sbin/t3os-wifi").read_text()
@@ -317,6 +351,20 @@ class ConfigTests(unittest.TestCase):
                      "T3OS_TIMEZONE": "UTC"})
             self.assertEqual(result.splitlines(), ["Café $5 $(touch executed)", "example", name])
             self.assertFalse(Path(stick, "executed").exists())
+
+            script = script.rpartition("\n")[0] + '\necho "${!1:-},${!2:-}"'
+            pairs = (("SSH_KEYS_FILE", "GITHUB_USER"), ("T3OS_HOSTNAME", "T3OS_HOSTNAME_PREFIX"),
+                     ("WIFI_PASS_FILE", "WIFI_PASS"), ("TS_AUTHKEY_FILE", "TS_AUTHKEY"))
+            for key, other in (*pairs, *(pair[::-1] for pair in pairs)):
+                value, winner = ("/dev/null" if name.endswith("_FILE") else "example" for name in (key, other))
+                Path(stick, "build.env").write_text(f"{key}={value}\n")
+                for env, expected in (({other: winner}, f",{winner}"), ({other: ""}, f"{value},")):
+                    with self.subTest(key=key, env=env):
+                        result = subprocess.check_output(
+                            ["bash", "-c", script, "build.sh", key, other], cwd=stick, text=True,
+                            env={"HOME": tmp, "T3OS_CONFIG": "build.env", "T3OS_USER": "example",
+                                 "T3OS_TIMEZONE": "UTC", **env})
+                        self.assertEqual(result.strip(), expected)
 
 
     def test_no_wifi_name_is_longer_than_32_bytes(self):
@@ -413,7 +461,7 @@ sed 1d "answer$n"
     def test_an_already_ready_pc_after_a_temporary_name_is_still_skipped(self):
         new = "192.0.2.5\nbuild-1\nt3os\nfirst boot pending\n"
         ready = "192.0.2.5\nbuild-1\nbox\nready: ssh sam@box\nrestarted\n"
-        old = "192.0.2.9\nbuild-1\nother\nready: ssh sam@other\nrestarted\n"
+        old = "192.0.2.9\nbuild-1\nother\nready: ssh sam@other\nearlier\nrestarted\n"
         silent = "192.0.2.5\n"  # Still discovered, but no reply until it has a name.
         result = self.wait(new, *[silent] * 4, ready, second=old, args=())
         self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
@@ -425,9 +473,33 @@ sed 1d "answer$n"
                 self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout + result.stderr)
 
     def test_without_a_name_it_does_not_take_a_pc_that_was_ready_before(self):
-        old, new = "192.0.2.5\nbuild-1\nbox-1\nready: x\nrestarted\n", "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
-        result = self.wait(old, old, new.replace("restarted\n", ""), new, args=("-i", "key"))
-        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+        silent = "192.0.2.5\n"  # found, but too busy to answer
+        old = "192.0.2.5\nbuild-1\nbox-1\nready: x\nearlier\nrestarted\n"
+        new = "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
+        for answers in ((old, old, new.replace("restarted\n", ""), new), (silent, old, new), (silent, silent, old, old, new)):
+            with self.subTest(answers=answers):
+                result = self.wait(*answers, args=("-i", "key"))
+                self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+                self.assertIn("skipping box-1 (already ready)", result.stdout)
+        # One that restarts while we wait is ours, also when it was silent until then. A name always counts.
+        for answers, args in (((silent, silent, new.replace(".9", ".5")), ()), ((silent, old), ("box-1",))):
+            with self.subTest(answers=answers, args=args):
+                result = self.wait(*answers, args=args)
+                self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+
+    def test_the_pc_says_when_its_last_restart_was(self):
+        ask = (STICK / "wait.sh").read_text().split('"$user@$address" \'\n', 1)[1].split("' </dev/null", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in {"etc/t3os/build-id": "build-1\n", "etc/issue": "Ubuntu\n  t3os: ready: x\n",
+                               "var/lib/t3os/done": "", "proc/uptime": "300.25 1200.50\n"}.items():
+                Path(tmp, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, name).write_text(text)
+            for waited, condition, end in ((269, "no", "earlier\nrestarted\n"), (270, "no", "restarted\n"), (269, "yes", "")):
+                with self.subTest(waited=waited, condition=condition):
+                    code = re.sub(r"/(etc|var|proc)/", rf"{tmp}/\1/", ask.replace("""'"$((SECONDS + 30))"'""", str(waited + 30)))
+                    result = subprocess.run(["bash", "-c", f"systemctl() {{ echo {condition}; }}; hostname() {{ echo box; }}\n{code}"],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.stdout, "build-1\nbox\nready: x\n" + end, result.stderr)
 
     def test_it_leaves_a_pc_that_gets_another_name(self):
         # Two PCs from one stick. The first one found is not the one that we wait for.
@@ -476,11 +548,34 @@ tar() { :; }
                                         env={"screens": screens}, text=True, capture_output=True)
                 self.assertEqual("started update" in result.stdout, screens in ("fresh", "idle"), result.stderr)
 
+    def test_the_main_screen_does_not_replace_a_forward_of_the_user(self):
+        share = (STICK / "desktop.sh").read_text().split("restart t3os-wm t3os-panel t3os-spaced'\n", 1)[1] \
+            .split("\n# Re-added every run", 1)[0]
+        mocks = """
+r() { bash -c "$1"; }
+tailscale() { if [[ $* == "serve status --json" ]]; then echo "$forwards"; else echo "$*" >&2; fi; }
+export -f tailscale
+"""
+        for forward, command, message in ((None, "serve --bg --tcp 5999 tcp://localhost:5999\n", ""),
+                                          ("localhost:5999", "", ""),
+                                          ("localhost:8080", "", "VNC not shared: this box already forwards port 5999")):
+            other = {"TCPForward": "localhost:5999"}  # the main screen on another port
+            forwards = {"TCP": {"5914": other, "5999": {"TCPForward": forward}, "6000": other}} if forward else {}
+            with self.subTest(forward=forward):
+                result = subprocess.run(["bash", "-c", mocks + share], text=True, capture_output=True, check=True,
+                                        env={"forwards": json.dumps(forwards, indent=2), "PATH": os.environ["PATH"]})
+                self.assertEqual(result.stderr, command)
+                self.assertTrue(result.stdout.startswith(message) and bool(result.stdout) == bool(message), result.stdout)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib, which the PC has")
     def test_codex_keeps_one_desktop_table(self):
+        import tomllib
         writer = (STICK / "desktop.sh").read_text().split("r 'python3 -' <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         old, new = 'command = "/opt/t3os/desktop-mcp/bin/python"\n', 'command = "/usr/bin/python3"\n'
+        key = 'default_tools_approval_mode = "approve"'
         for header in ("", "[mcp_servers.desktop]\n", "[mcp_servers.desktop] # desktop\n", "  [mcp_servers.desktop]\n",
-                       '[mcp_servers.desktop] # was command = "/opt/t3os/desktop-mcp/bin/python"\n'):
+                       '[mcp_servers.desktop] # was command = "/opt/t3os/desktop-mcp/bin/python"\n',
+                       '[mcp_servers."desktop"]\n', "[mcp_servers . desktop]\n", """ [ "mcp_servers"\t.'desktop' ] # desktop\n"""):
             with self.subTest(header=header), tempfile.TemporaryDirectory() as home:
                 config = Path(home) / ".codex/config.toml"
                 config.parent.mkdir()
@@ -489,12 +584,93 @@ tar() { :; }
                     subprocess.run([sys.executable, "-c", writer], env={"HOME": home}, check=True)
                 text = config.read_text()
                 self.assertEqual(text.count("[mcp_servers.desktop]"), 1, text)
-                self.assertEqual(text.count('default_tools_approval_mode = "approve"'), 1, text)
-                self.assertIn(header, text)
+                self.assertEqual(text.count(key), 1, text)
+                self.assertIn(header.partition("#")[2], text)
                 self.assertIn(("\n  " if header else "\n") + new, text)
+                self.assertEqual(tomllib.loads(text)["mcp_servers"]["desktop"]["command"], "/usr/bin/python3")
+                # The setting of another server does not count.
+                config.write_text(f"[mcp_servers.desktop]\n  [mcp_servers.x]\n  {key}\n")
+                subprocess.run([sys.executable, "-c", writer], env={"HOME": home}, check=True)
+                self.assertEqual(config.read_text().count(key), 2)
+        # Only the desktop server gets the setting, also after a comment with its name, and at the end of the file.
+        for text in (f'[mcp_servers.x]\n{key.replace("approve", "ask")}\n# [mcp_servers.desktop]\n[mcp_servers."desktop"]\ncommand = "y"\n',
+                     '[mcp_servers.x]\n# [mcp_servers.desktop]\n', 'model = "m"\n[mcp_servers.desktop.env]\nA = "1"\n[mcp_servers.desktop]'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as home:
+                config = Path(home) / ".codex/config.toml"
+                config.parent.mkdir()
+                config.write_text(text)
+                subprocess.run([sys.executable, "-c", writer], env={"HOME": home}, check=True)
+                before, after = tomllib.loads(text), tomllib.loads(config.read_text())
+                self.assertEqual(after["mcp_servers"].pop("desktop")["default_tools_approval_mode"], "approve")
+                before["mcp_servers"].pop("desktop", None)
+                self.assertEqual(after, before)
+        # Codex could not read these after the change, so they stay as they are.
+        for text in ('[mcp_servers]\ndesktop = { command = "x" }\n', '[mcp_servers.desktop]\n[mcp_servers."desktop"]\n',
+                     'instructions = """\n[mcp_servers.desktop]\n"""\n',
+                     'instructions = """\n[mcp_servers.desktop]\n"""\n[mcp_servers.desktop]\ncommand = "x"\n',
+                     'instructions = """\n[mcp_servers."desktop"]\n"""\n[mcp_servers.desktop]\n' + key + "\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as home:
+                config = Path(home) / ".codex/config.toml"
+                config.parent.mkdir()
+                config.write_text(text)
+                self.assertNotEqual(subprocess.run([sys.executable, "-c", writer], env={"HOME": home}, capture_output=True).returncode, 0)
+                self.assertEqual(config.read_text(), text)
+
+    def test_desktop_restores_the_main_screen_after_each_viewer_resize(self):
+        setup = re.search(r"r '(systemctl --user daemon-reload[^']+)'", (STICK / "desktop.sh").read_text())[1]
+        # As Xvnc does after a viewer changed the size: the name 1440x900 is in use, but not on VNC-0.
+        # A mode of our own stays, and a second --addmode works.
+        mocks = r"""
+systemctl() { if [[ $2 == restart ]]; then echo restarted; fi; }
+xdpyinfo() { echo "  dimensions:    $size pixels (264x174 millimeters)"; }
+xrandr() {
+    case "$1" in
+        --newmode) [[ $2 != 1440x900 && $2 != "$ours" ]] && ours=$2 ;;
+        --addmode) [[ $2 == VNC-0 && $3 == "$ours" ]] ;;
+        --output) [[ $2 == VNC-0 && $4 == "$ours" ]] && echo restored ;;
+    esac
+}
+"""
+        for size, output in (("1000x660", ["restored", "restarted"] * 2), ("1440x900", ["restarted"] * 2)):
+            with self.subTest(size=size):
+                result = subprocess.run(["bash", "-c", mocks + setup + " &&\n" + setup], env={"size": size},
+                                        text=True, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout.splitlines()), (0, output), result.stderr)
 
 
 class GitHubSetupTests(unittest.TestCase):
+    def test_final_checks_fail_without_a_login_or_the_authentication_message(self):
+        # Run the final remote command with simulated replies from GitHub.
+        mocks = r"""
+gh() { :; }
+ssh() {
+    case "${!#}" in
+        hostname) echo box ;;
+        *known_hosts*) cat >/dev/null ;;
+        *"gh api user"*) bash -c '
+            gh() { [[ $gh_code == 0 ]] && echo octocat || { echo "gh: Bad credentials (HTTP 401)" >&2; return 1; }; }
+            git() { :; }
+            ssh() { echo "$ssh_reply" >&2; return "$ssh_code"; }
+        '"${!#}" ;;
+    esac
+}
+"""
+        script = mocks + (STICK / "github.sh").read_text()
+        greeting = "Hi octocat! You've successfully authenticated, but GitHub does not provide shell access."
+        for gh_code, ssh_code, ssh_reply, error in ((0, 1, greeting, None),
+                                                    (0, 255, "Permission denied (publickey).", "Permission denied (publickey)."),
+                                                    (1, 1, greeting, "gh: Bad credentials (HTTP 401)")):
+            with self.subTest(gh_code=gh_code, ssh_code=ssh_code):
+                env = {"GIT_NAME": "Tester", "GIT_EMAIL": "tester@example.org", "gh_code": str(gh_code),
+                       "ssh_reply": ssh_reply, "ssh_code": str(ssh_code)}
+                result = subprocess.run(["bash", "-c", script, "github", "box"], env=env, text=True, capture_output=True)
+                if error:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("successfully authenticated", result.stdout)
+
     def test_existing_signing_key_is_not_readded_under_pipefail(self):
         # When `gh api user/ssh_signing_keys` emits more than a pipe buffer, `grep -qF`
         # closes the pipe after matching the first line and `gh` exits with SIGPIPE (141).
@@ -579,3 +755,25 @@ class GitHubSetupTests(unittest.TestCase):
             result = subprocess.run(["bash", str(STICK / "github.sh"), "box"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--type signing", added.read_text())
+
+    def test_github_checks_ignore_forwarded_keys(self):
+        # Ask ssh for the effective options of both GitHub probes without connecting.
+        mocks = r"""
+gh() { :; }
+ssh() {
+    case "${!#}" in
+        hostname) echo box ;;
+        *known_hosts*) cat >/dev/null ;;
+        *"-T git@github.com"*) command ssh -G -F "$config" "$@" | grep -E '^(forwardagent|controlpath) ' ;;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp, "ssh_config")
+            config.write_text("Host *\n  ForwardAgent yes\n  ControlMaster auto\n  ControlPath /tmp/box-shared\n")
+            env = {"config": str(config), "GIT_NAME": "Tester", "GIT_EMAIL": "tester@example.org"}
+            script = mocks + (STICK / "github.sh").read_text()
+            result = subprocess.run(["bash", "-c", script, "github", "box"], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("forwardagent no"), 2, result.stdout)
+            self.assertNotIn("/tmp/box-shared", result.stdout)

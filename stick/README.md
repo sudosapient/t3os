@@ -27,7 +27,8 @@ This page is the reference for people who want to know or change how it works.
 - Ubuntu can update storage metadata while it starts, even when the installer
   refuses to continue. Disconnect a disk that must not change at all.
 - Keep the USB drive, the ISO and `.cache` private. They hold the SSH host key of
-  the PC, and the Wi-Fi password and Tailscale key if you give them.
+  the PC, and the Wi-Fi password, Tailscale key and console password hash if you give
+  them.
 - There is no ISO to download. Each one is made for its owner.
 
 ## Settings
@@ -38,6 +39,13 @@ with spaces or `#`. In this file, the builder accepts absolute paths and expands
 
 Environment variables override the file. Bash leaves a quoted `~` unchanged,
 so run `T3OS_LAYER="$HOME/my layer" stick/build.sh` to use the same path.
+
+Only `build.sh` reads the file. `find.sh`, `wait.sh`, `desktop.sh` and `secret.sh` also
+use `T3OS_HOME`, but only from the environment. To change it, run
+`export T3OS_HOME="$HOME/my-pc"` in each terminal before you run any of these scripts. If
+it is only in the file, `find.sh` and `wait.sh` look for the SSH host key in the default
+folder and do not find the PC. `WIFI_PASS_FILE` and `TS_AUTHKEY_FILE` have their own paths
+and do not follow `T3OS_HOME`.
 
 | Setting | Meaning | Default |
 |---|---|---|
@@ -52,7 +60,7 @@ so run `T3OS_LAYER="$HOME/my layer" stick/build.sh` to use the same path.
 | `WIFI_SSID`, `WIFI_PASS_FILE` | Wi-Fi with a normal password (WPA personal) | Ethernet only |
 | `TS_AUTHKEY_FILE`, `TS_TAGS` | Tailscale auth key, or an OAuth client secret with its tags | Not joined |
 | `T3OS_INSTALL_PING` | `0` turns off the [anonymous ping](../docs/security.md#what-t3os-sends) after the install. `DO_NOT_TRACK=1` does too | `1` |
-| `T3OS_HOME` | Folder for the SSH host key and `known_hosts` | `~/.config/t3os` |
+| `T3OS_HOME` | Folder for the SSH host key, `known_hosts`, `secrets/` and `vnc-password`. Export it, do not set it only in the file | `~/.config/t3os` |
 | `T3OS_LAYER` | A [package layer](#package-layer) that you built, or `none` | The one of the release |
 
 ## What it installs
@@ -105,11 +113,11 @@ The installer uses one disk.
 | Mount | Contents | Size |
 |---|---|---|
 | `/` | Ubuntu and `/tmp` | Up to 100 GiB, ext4 |
-| Swap | More room when memory is full | 32 GiB or the size of the RAM, whichever is larger, but at most an eighth of the disk |
+| Swap | More room when memory is full | 32 GiB or the size of the RAM, whichever is larger, but at most an eighth of the disk. On a disk of 128 or 256 GB, the file `/swap.img` |
 | `/var/lib/t3` | `~/.t3/userdata` and `~/.t3/runtime` | A quarter of the rest, from 32 to 128 GiB, XFS |
 | `/home` | Projects, worktrees, caches and agent data | Everything else, XFS |
 
-- `/home` gets about 44 GB on a 128 GB disk, 74 GB on 256 GB, and 248 GB on 500 GB.
+- `/home` gets about 58 GB on a 128 GB disk, 102 GB on 256 GB, and 248 GB on 500 GB.
 - T3 Code's database has its own volume, so a full `/home` cannot stop it. With
   less than 64 GiB left after swap, it stays on `/home`.
 - Everything else is on one mount, because hard links do not work across mounts.
@@ -132,12 +140,15 @@ can use at most 6 GB of memory and 1 GB of swap for each screen.
   `SessionStart` hook for Claude Code. An explicit `DISPLAY` wins (for example
   from SSH or `xvfb-run`), except one inherited from an outer agent that started
   this one.
+- A job in tmux belongs to no agent (`/etc/tmux.conf`). It still gets the `DISPLAY` of the
+  shell that starts its tmux session, and then it ends with that screen.
 - Shells also get the variables of the T3 Code service, such as `T3CODE_HOME`. If an
   agent starts a test copy of T3 Code, that copy can use your real data.
 - Codex keeps one `desktop` process for each thread until its app server restarts. Each
   one uses about 15 MB.
 - The main screen is `:99`, on VNC port 5999. Screen N is `:100+N`, on VNC port
-  5910+N. `tailscale serve` shares the ports on your tailnet.
+  5910+N. `tailscale serve` shares the ports on your tailnet. If you already
+  forward such a port to something else, that stays, and the screen is only on `localhost`.
 - T3 Code ends an agent after **Stop**, and 2 to 8 minutes after its last answer. The
   next message starts it again, and its first desktop action gives it the same screen
   back. At most 3 screens wait like this. With more, the oldest one closes early.
@@ -219,7 +230,7 @@ what a PC was installed from and how it was updated:
   first boot sets the time of the first line, after it corrected the clock.
 - No host names, user names or addresses.
 - The file has the append-only flag, so only `>>` works, as root. After you add a
-  line, update the console too: replace the one line in `/etc/issue` that starts with
+  line, update the console too: replace the one line in `/etc/issue.d/t3os.issue` that starts with
   `t3os `. The new text is `t3os $(/usr/local/lib/t3os/release)`.
 
 ## Install test

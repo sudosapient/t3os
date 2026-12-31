@@ -46,11 +46,13 @@ the setup.
 - Click **t3os** in the bar at the bottom, or press Super+A, and choose a screen. It
   opens for watching only.
 - To use the mouse and keyboard there, press F8 (on a Mac, fn+F8), choose **Options**,
-  then **Input**, and turn off **View only**. To go back, press F8 and choose
-  **Disconnect**. If F8 opens the menu of your own viewer, such as TigerVNC, choose
-  **Send F8** in it first.
+  then **Input**, turn off **View only**, and choose **OK**. To go back, press F8 and
+  choose **Disconnect**. If F8 opens the menu of your own viewer, such as TigerVNC,
+  choose **Send F8** in it first.
 - You can also open a screen directly: `vnc://t3os:5911` is screen 1,
   `vnc://t3os:5912` is screen 2.
+- Chrome on screen 1 saves downloads in `~/Downloads/screen-1/`, and so on. The files stay
+  after the screen closes.
 - For your own picture on all screens, save it on the PC as
   `~/.config/t3os/wallpaper.png`. New screens use it. For the main screen, also run
   `systemctl --user restart t3os-panel`.
@@ -95,8 +97,8 @@ ssh t3os sudo reboot
 ssh t3os sudo poweroff
 ```
 
-A short press on the power button does nothing. T3 Code starts again by itself
-after a restart.
+A short press on the power button does nothing. In a VM it turns t3os off, so that
+the host can stop the VM cleanly. T3 Code starts again by itself after a restart.
 
 After a power cut the PC [may stay off](../README.md#the-pc-stays-off-after-a-power-cut).
 
@@ -120,8 +122,8 @@ Your agents use it, and you can too: `ssh t3os t3os info`.
 | Command | Does |
 |---|---|
 | `t3os info` | Version, updates and hardware of the PC, and if a newer release is out |
-| `t3os guide` | [Known catches](../README.md#known-catches) from the newest release. It also works offline |
-| `t3os feedback` | Writes a report about t3os. It is sent only after you say yes |
+| `t3os guide catches` | [Known catches](../README.md#known-catches) from the newest release. It also works offline |
+| `t3os feedback --help` | How to write a report about t3os. It is sent only after you say yes |
 | `t3os update` | What a newer release changes, and how an agent applies it |
 | `t3os doctor` | The check below, on the PC itself |
 
@@ -204,7 +206,7 @@ Run this on the PC. SSH over Tailscale stops for a moment.
 new=my-pc
 sudo sed -i "s/^127\.0\.1\.1 .*/127.0.1.1 $new/" /etc/hosts
 sudo hostnamectl set-hostname "$new"
-sudo sed -i "s/^\(  t3os: .*ssh [^@]*@\)[^ ]*/\1$new/" /etc/issue
+sudo sed -i "s/^\(  t3os: .*ssh [^@]*@\)[^ ]*/\1$new/" /etc/issue.d/t3os.issue
 sudo tailscale set --hostname=
 sudo systemctl restart avahi-daemon tailscaled
 ```

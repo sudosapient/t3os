@@ -10,8 +10,10 @@
 This command prints, and it records. You do the work. It never changes the
 system, and it never runs anything that it downloads.
 
-It asks GitHub which release is the newest when you run info, guide or update,
-and once a day when a session starts. It sends nothing else by itself.
+It asks GitHub which release is the newest when you run info, guide, update or
+doctor, and once a day when a session starts. The doctor also asks Google or
+Cloudflare for the time. A new feedback draft runs the doctor, but sends
+nothing from the report.
 
 Python standard library only. The tests also run on Python 3.9 (macOS).
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -155,21 +158,29 @@ def newest_copy(newest: Optional[Release]) -> Tuple[Copy, str]:
         path = newest.archive()
         current = installed if installed.release == newest else tarball(path)
         if current.release != newest:
-            CACHE.mkdir(parents=True, exist_ok=True)
             part = path.with_suffix(f".{os.getpid()}")
             status, body = curl(f"{RELEASES}/download/v{newest.version}/t3os.tar.gz", 20)
-            part.write_bytes(body if status == 200 else b"")
-            if tarball(part).release == newest:
-                part.replace(path)
-                current = tarball(path)
-            else:
-                part.unlink()
-                note = (f"The file of release {newest.version} did not download. " if status != 200 else
-                        f"The file of release {newest.version} does not match its VERSION, so it was not used. ")
+            note = f"The file of release {newest.version} did not download. "
+            if status == 200:
+                try:
+                    CACHE.mkdir(parents=True, exist_ok=True)
+                    part.write_bytes(body)
+                    if tarball(part).release == newest:
+                        part.replace(path)
+                        current = tarball(path)
+                    else:
+                        part.unlink()
+                        note = f"The file of release {newest.version} does not match its VERSION, so it was not used. "
+                except OSError as error:  # a full disk, or a sandbox that cannot write here
+                    with contextlib.suppress(OSError):
+                        part.unlink()
+                    note = f"The file of release {newest.version} could not be saved: {error.strerror}. "
         prune_guides(newest, keep_older=current.release != newest)
         if current.release == newest:
             return current, ""
-    saved = [copy for copy in map(tarball, CACHE.glob("t3os-*.tar.gz")) if copy.release]
+    # Check again: a withdrawn release stays in a cache that cannot be written.
+    saved = [copy for copy in map(tarball, CACHE.glob("t3os-*.tar.gz")) if copy.release
+             and (not newest or number(copy.release.version) < number(newest.version))]
     return max(saved + [installed], key=lambda copy: number(copy.release and copy.release.version)), note
 
 
@@ -208,6 +219,17 @@ def open_start(entries: List[dict]) -> Optional[dict]:
         kind = entry.get("kind")
         start = entry if kind == "update-started" else None if kind in ("updated", "update-stopped") else start
     return start
+
+
+def unfinished(entries: List[dict]) -> List[dict]:
+    """The starts since the last update that finished. The PC can still have files from each of them."""
+    starts: List[dict] = []
+    for entry in entries:
+        if entry.get("kind") in ("install", "updated"):
+            starts = []
+        elif entry.get("kind") == "update-started":
+            starts.append(entry)
+    return starts
 
 
 def first_line(path: str, pattern: str = "(.*)") -> str:
@@ -349,6 +371,7 @@ def masker() -> Callable[[str], str]:
     user = pwd.getpwuid(os.getuid())
     wifi = subprocess.run(["sudo", "-n", "cat", str(WIFI)], capture_output=True, text=True).stdout
     private = [user.pw_gecos.split(",")[0], *map(json.loads, re.findall(r'"(?:[^"\\]|\\.)+"', wifi))]
+    private += [tidy(text) for text in private]  # as in the report, where a special space is a normal one
     return doctor.masker("box", {socket.gethostname(), socket.gethostname().split(".")[0]}, user.pw_name, private)
 
 
@@ -382,8 +405,12 @@ def save(draft: dict) -> None:
     part.replace(path)
 
 
+def saved_draft(name: str) -> Optional[dict]:
+    return next((d for d in read_drafts() if d["id"] == name), None)
+
+
 def find_draft(name: str) -> dict:
-    draft = next((d for d in read_drafts() if d["id"] == name), None)
+    draft = saved_draft(name)
     if not draft:
         raise Stop(f"There is no draft '{name}'. See: t3os feedback list")
     return draft
@@ -483,11 +510,20 @@ def draft_report(args: argparse.Namespace) -> None:
         "hardware": hardware(), "kernel": os.uname().release}
     # The same report gets the same ID, so a loop makes one draft.
     name = hashlib.sha256(json.dumps(report).encode()).hexdigest()[:6]
-    known = next((d for d in read_drafts() if d["id"] == name), None)
-    if known and known.get("sent"):
-        raise Stop(f"This exact report was sent on {known['sent']}. Do not send it again.")
-    draft = known or {"id": name, "report": {**report, "failedChecks": failed_checks()}}
-    save(draft)
+    draft = saved_draft(name)
+    if not draft:
+        checks = failed_checks()
+        DRAFTS.mkdir(parents=True, exist_ok=True)
+        with (DRAFTS / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # The doctor takes a while. In that time another agent can save this report, show it to the
+            # user and send it. Then that one counts, because the user said yes to it.
+            draft = saved_draft(name)
+            if not draft:
+                draft = {"id": name, "report": {**report, "failedChecks": checks}}
+                save(draft)
+    if draft.get("sent"):
+        raise Stop(f"This exact report was sent on {draft['sent']}. Do not send it again.")
     print(f"""{test_note()}Draft {name} is saved on this PC. Nothing was sent. "~", USER, box, IP and [redacted] replace private text.
 If something private is left, or it is wrong: t3os feedback drop {name}, and write it again.
 
@@ -548,7 +584,7 @@ def append(entry: dict) -> None:
         raise Stop(f"Could not write {HISTORY}: {done.stderr.decode(errors='replace').strip()}")
     title = subprocess.run([str(RELEASE_TEXT)], capture_output=True, text=True).stdout.strip() if RELEASE_TEXT.exists() else ""
     if title:  # the console login screen shows it
-        subprocess.run(["sudo", "-n", "sh", "-c", 'sed -i "s|^t3os .*|t3os $1|" /etc/issue && agetty --reload', "sh", title],
+        subprocess.run(["sudo", "-n", "sh", "-c", 'sed -i "s|^t3os .*|t3os $1|" /etc/issue.d/t3os.issue && agetty --reload', "sh", title],
                        capture_output=True)
 
 
@@ -564,7 +600,10 @@ def update(args: argparse.Namespace) -> None:
     if args.action == "show":
         return show_update(entries)
     if args.action == "told":
-        notice_state(told=time.time())
+        try:
+            notice_state(told=time.time())
+        except OSError as error:
+            raise Stop(f"Could not save this, so new sessions can repeat the notice: {error}")
         print("Saved. New sessions get no notice about updates for a day.")
         return
     if not entries:
@@ -598,7 +637,10 @@ def update(args: argparse.Namespace) -> None:
         line.update(done_line(now, start))
     append({**line, "by": agent()})
     if args.action != "start":  # an agent can die in the middle, and then the next session must hear about it
-        notice_state(told=time.time())
+        try:
+            notice_state(told=time.time())
+        except OSError as error:  # the record is saved, and a second try would find no open update
+            print(f"The update record is saved. Only the notice cache could not be written: {error}", file=sys.stderr)
     print(f"{test_note()}Recorded: {line['kind']}. This PC runs {label(line)}.")
     if args.action == "start":
         print(f"Update target: {newest.version} ({newest.commit}).")
@@ -625,8 +667,11 @@ def show_update(entries: List[dict]) -> None:
     now, newest = (entries[-1] if entries else {}), newest_release()
     start = open_start(entries)
     print(f"{test_note()}This PC runs {label(now)}. {compare(now, newest).replace('See what changed: t3os update', '').strip()}")
-    if start:
-        print(f"UNFINISHED UPDATE to {label(start.get('target') or {})}, started {start.get('time')} by {start.get('by')}.")
+    tried = unfinished(entries)
+    for entry in tried:
+        print(f"UNFINISHED UPDATE to {label(entry.get('target') or {})}, started {entry.get('time')} by {entry.get('by')}.")
+    if tried:  # without the reason of a stop: it can have private text, and people post this output
+        print(f"Files from it can be on this PC. The end of {HISTORY} says what was done.")
     if newest and ((newest.commit == now.get("commit") and not start)
                    or number(newest.version) < number(now.get("version"))):
         # A release can have been withdrawn even when there is nothing to install.
@@ -652,17 +697,25 @@ Do not start before your user says yes to {newest.version}.""")
 def notice_state(**change) -> dict:
     """When this PC asked GitHub, what it said, and when an agent told the user."""
     path = CACHE / "notice.json"
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        state = {}
-    if change:
+
+    def read():
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    if not change:
+        return read()
+    CACHE.mkdir(parents=True, exist_ok=True)
+    # Lock a stable file: each writer replaces notice.json with a new inode.
+    with (CACHE / "notice.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read()
         state.update(change)
-        CACHE.mkdir(parents=True, exist_ok=True)
         part = path.with_suffix(f".{os.getpid()}")
         part.write_text(json.dumps(state))
         part.replace(path)
-    return state
+        return state
 
 
 def seconds(text) -> float:

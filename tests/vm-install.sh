@@ -7,7 +7,7 @@
 # installs it in a VM from a virtual USB drive. The VM starts with a wrong
 # hardware clock, and NTP and NTS are blocked, so chrony cannot fix it first.
 # The test waits for first boot to finish and reboot, then checks file modes,
-# clocks, services and bin/t3os-doctor.
+# clocks, services and bin/t3os-doctor, and turns the VM off with its power button.
 #
 # The ISO needs a commit, so run this in a clone or in an unpacked tarball. For a
 # test machine without the clone: `git archive --prefix=t3os/ HEAD`. For the files
@@ -85,7 +85,7 @@ qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 6 -m "${VM_MEMORY:-10
   -device qemu-xhci -device usb-storage,drive=usb,removable=on,bootindex=2 \
   -netdev user,id=lan,hostfwd=tcp:127.0.0.1:$port-:22,hostfwd=tcp:127.0.0.1:$t3_port-:3773 -device virtio-net-pci,netdev=lan \
   -rtc base="$(date -u -d "${RTC_OFFSET:-+400 days}" +%Y-%m-%dT%H:%M:%S)" \
-  -serial file:"$work/serial.log" &
+  -serial file:"$work/serial.log" -monitor unix:"$work/monitor",server=on,wait=off &
 vm=$!
 
 # First boot reboots at the end. Its unit is then skipped (ConditionResult=no).
@@ -93,7 +93,7 @@ deadline=$((SECONDS + 5400))
 last=
 until [[ $(box 'systemctl show -p ConditionResult --value t3os-firstboot; test -e /var/lib/t3os/done && echo done' 2>/dev/null) == $'no\ndone' ]]; do
   kill -0 $vm 2>/dev/null || fail "the VM stopped"
-  now=$(box "sed -n 's/^  t3os: //p' /etc/issue" 2>/dev/null || true)
+  now=$(box "sed -n 's/^  t3os: //p' /etc/issue.d/t3os.issue" 2>/dev/null || true)
   [[ -z $now || $now == "$last" ]] || echo "$((SECONDS / 60)) min: $now"
   last=${now:-$last}
   ((SECONDS < deadline)) || fail "not ready after 90 minutes. Last status: $last"
@@ -115,7 +115,7 @@ box 'timeout 300 systemctl is-system-running --wait || systemctl --failed --no-l
 box 'journalctl -b all -o short-iso --no-pager; journalctl --user -b all --no-pager' >"$work/journal.log" || true
 
 echo "== status"
-box cat /etc/issue | tee "$work/issue"
+box cat /etc/issue.d/t3os.issue | tee "$work/issue"
 grep -q 't3os: ready: ' "$work/issue" || fail "first boot did not end with ready"
 
 echo "== version"
@@ -237,4 +237,28 @@ box 't3os info && t3os update --notice && test -s ~/.cache/t3os/notice.json' || 
 box 'T3OS_RELEASES_URL=http://127.0.0.1:9 t3os guide catches' | grep MT7925 >/dev/null || fail "no guide without a network"
 box 't3os feedback bug --area other --expected "a draft" --actual "on $(hostname) in $HOME/x" | tee /dev/stderr | grep -q "Nothing was sent" &&
   ! grep -rqE "t3os-vm|/home/tester" ~/.local/state/t3os/feedback' || fail "t3os feedback does not make a masked draft"
+
+echo "== power button"
+# The last check, because it turns the VM off. This is how Proxmox and Incus stop a VM.
+python3 - "$work/monitor" <<'PY' || fail "cannot press the power button"
+import socket, sys
+monitor = socket.socket(socket.AF_UNIX)
+monitor.settimeout(30)
+monitor.connect(sys.argv[1])
+# Wait for the prompt after the command too. QEMU 8.2 can lose a command when the client leaves early.
+for command in (b"", b"system_powerdown\n"):
+    monitor.sendall(command)
+    text = b""
+    while not text.endswith(b"(qemu) "):
+        data = monitor.recv(4096)
+        assert data, "QEMU closed the monitor"
+        text += data
+PY
+deadline=$((SECONDS + 180)) # as long as Proxmox waits
+while kill -0 $vm 2>/dev/null; do
+  ((SECONDS < deadline)) || fail "the power button does not turn the VM off"
+  sleep 1
+done
+wait $vm || fail "the VM did not turn off cleanly"
+vm=
 echo "vm-install: PASS"

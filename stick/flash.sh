@@ -103,7 +103,7 @@ if [[ $(uname -s) == Darwin ]]; then
     dd if="$1" bs=4m status=progress | cmp -n "$3" - "/dev/$2"' bash "$iso" "$disk" "$size" 2>&1 | progress "$size" || fail "$broken"
   diskutil eject "/dev/$disk" || true # the drive is already written and checked
 else
-  [[ $disk =~ ^[a-z]+$ && -b /dev/$disk ]] || fail "give a whole disk like sdb"
+  (LC_ALL=C; [[ $disk =~ ^[a-z]+$ ]]) && [[ -b /dev/$disk ]] || fail "give a whole disk like sdb"
   dev=/dev/$disk
   before=$(identity)
   read -r tran kind _ <<<"$before"
@@ -149,6 +149,9 @@ os.environ["LC_ALL"] = "C"  # `progress` reads English
 write = ["dd", f"if={iso}", "bs=4M", "status=progress", "oflag=direct", "conv=fsync"]
 if subprocess.run(write, stdout=fd).returncode:
     sys.exit(1)
+# The dd of Ubuntu 26.04 can ignore oflag=direct and leave a copy in memory. Drop that copy,
+# or cmp reads it and not the drive.
+subprocess.run(["blockdev", "--flushbufs", dev], check=True)
 print("t3os: checking", flush=True)
 # cmp shows no progress, so a second dd feeds it.
 feed = subprocess.Popen(["dd", f"if={iso}", "bs=4M", "status=progress"], stdout=subprocess.PIPE)

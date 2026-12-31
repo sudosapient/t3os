@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -26,6 +27,9 @@ lsblk() {
         *) exit 2 ;;
     esac
 }
+stat() { echo "${room:-1000 1000000}"; }  # total and free bytes of the firmware
+mountpoint() { [ -n "$room" ]; }
+mount() { [ "$*" = "-o remount,ro /sys/firmware/efi/efivars" ] && [ "$room" != "262044 1" ] && : >"$sys/read-only"; }
 wipefs() {
     case "$5 $layout" in
         "/dev/$full unreadable") return 1 ;;
@@ -41,7 +45,7 @@ USB_SSD = "sdd disk 2000000000000 0 usb"
 
 
 class DiskGuardTests(unittest.TestCase):
-    def install(self, *disks, flag="t3os.auto", full="", layout="partitions", boot="8:1", stick=STICK_DISK):
+    def install(self, *disks, flag="t3os.auto", full="", layout="partitions", boot="8:1", stick=STICK_DISK, room=""):
         """The disk that early.sh gives to the installer, or its message when it stops."""
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp, "autoinstall.yaml")
@@ -61,14 +65,22 @@ class DiskGuardTests(unittest.TestCase):
             result = subprocess.run(
                 ["sh", "-c", PROBES + GUARD], input=f"autoinstall {flag} ---\n", text=True, capture_output=True,
                 env={"disks": "\n".join((stick, *disks)), "full": full, "layout": layout, "boot": boot,
-                     "answers": str(config), "sys": tmp, "PATH": os.environ["PATH"]})
+                     "answers": str(config), "sys": tmp, "room": room, "PATH": os.environ["PATH"]})
             before, after = (path.read_text() for path in (STICK / "autoinstall.yaml", config))
             if result.returncode:
                 self.assertEqual(after, before, "stopped, but the installer has a disk")
                 return result.stderr
             disk = result.stdout.split("installing on /dev/")[1].split()[0]
-            self.assertEqual(after, before.replace("@DISK@", f"/dev/{disk}"))
-            return disk
+            self.assertEqual(after.replace("nvram: false", "nvram: true"), before.replace("@DISK@", f"/dev/{disk}"))
+            self.assertEqual("update_nvram: false" in after, Path(tmp, "read-only").exists())
+            return disk + " without a boot entry" * ("update_nvram: true" not in after)
+
+    def test_a_full_firmware_does_not_stop_the_install_after_the_erase(self):
+        for room in ("262044 196328", "262044 4096", "0 0"):  # the last one does not say what is free
+            self.assertEqual(self.install(NVME, room=room), "nvme0n1")
+        for room in ("262044 4095", "131072 0"):
+            self.assertEqual(self.install(NVME, room=room), "nvme0n1 without a boot entry")
+        self.assertIn("NO-BOOT-ENTRY", self.install(NVME, room="262044 1"))  # cannot be read-only
 
     def test_unattended_install_requires_blank_disks(self):
         self.assertEqual(self.install(NVME), "nvme0n1")
@@ -129,11 +141,11 @@ class DiskGuardTests(unittest.TestCase):
 class ScreenTests(unittest.TestCase):
     """What screen.sh shows. It draws on a file here."""
 
-    def draw(self, *calls, log="", **more):
+    def draw(self, *calls, log="", disk="/dev/nvme0n1 (1T Disk)", **more):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "log").write_text(log)
-            (tmp / "disk").write_text("/dev/nvme0n1 (1T Disk)\n")
+            (tmp / "disk").write_text(disk + "\n")
             env = {"PATH": os.environ["PATH"], "TERMINAL": str(tmp / "tty"), "STATE": str(tmp), "LOG": str(tmp / "log"), **more}
             for call in calls:
                 subprocess.run(["sh", str(STICK / "screen.sh"), *call], env=env, check=True)
@@ -226,6 +238,13 @@ esac
         for calls in ([("step", str(n))] for n in range(1, 5)), ([("step", "1"), ("stop", "A", "T", long, long, "If " + long)],):
             for call in calls:
                 self.assertLessEqual(max(map(len, self.draw(*call).splitlines())), 80)
+        # The cut must not leave half of a letter, wherever it falls.
+        for model in ("Example NVMe SSD 1TB with Heat Sink", "é" * 60, "x" + "é" * 60):
+            for step in "234":
+                text = self.draw(("step", step), disk=f"/dev/nvme0n1 (931.5G {model})")
+                self.assertLessEqual(max(map(len, text.splitlines())), 80)
+                self.assertIn("Install Ubuntu on /dev/nvme0n1 (931.5G ", text)
+        self.assertIn("1TB with He...\n", self.draw(("step", "2"), disk="/dev/nvme0n1 (931.5G Example NVMe SSD 1TB with Heat Sink)"))
 
 
 class StageTests(unittest.TestCase):
@@ -268,7 +287,7 @@ class StageTests(unittest.TestCase):
 class StorageTests(unittest.TestCase):
     """Exercise first-boot allocation with a simulated volume group after swap."""
 
-    def allocate(self, free, existing=""):
+    def allocate(self, free, existing="", in_root=0):
         script = r"""
 set -euo pipefail
 . "$1"
@@ -287,7 +306,7 @@ make_data_volumes
 """
         result = subprocess.run(
             ["bash", "-c", script, "storage", STICK / "root/usr/local/lib/t3os/storage.sh"],
-            env={"remaining": str(free), "existing": existing}, text=True, capture_output=True,
+            env={"remaining": str(free), "existing": existing, "in_root": str(in_root)}, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.splitlines()
@@ -305,24 +324,35 @@ make_data_volumes
     def test_small_disk_has_one_volume(self):
         self.assertEqual(self.allocate(63), [self.HOME])
 
-    def test_swap_is_at_most_an_eighth_of_the_disk(self):
+    def test_a_swap_file_does_not_change_which_disks_get_a_volume_for_t3(self):
+        self.assertEqual(self.allocate(84, in_root=20), ["-y -n t3 -L 32g ubuntu-vg-1", self.HOME])
+        self.assertEqual(self.allocate(83, in_root=20), [self.HOME])
+
+    def test_swap_is_at_most_an_eighth_of_the_disk_and_on_a_small_one_a_file(self):
         script = r"""
 . "$1"
 PATH=/nonexistent
 vg=ubuntu-vg-1
 vg_gib() { echo "$group_gib"; }
+root_gib() { echo "$((group_gib < 200 ? group_gib / 2 : 100))"; }
 awk() { echo "$ram_gib"; }
 lvs() { return 1; }
 lvcreate() { echo "$@"; }
-blkid() { echo swap; }
+blkid() { [[ $* == *swap.img ]] || echo swap; }
+fallocate() { echo "$@"; }
+chmod() { :; }
+mkswap() { :; }
 make_swap
+echo "$swap"
 """
-        for disk, ram, size in ((61, 8, 7), (126, 8, 15), (500, 16, 32), (500, 64, 62), (1800, 64, 64)):
+        for disk, ram, size, file in ((61, 8, 7, False), (126, 8, 15, True), (235, 64, 29, True), (500, 16, 32, False),
+                                      (500, 64, 62, False), (1800, 64, 64, False)):
             with self.subTest(disk=disk, ram=ram):
                 result = subprocess.run(
                     ["bash", "-c", script, "storage", STICK / "root/usr/local/lib/t3os/storage.sh"],
                     env={"group_gib": str(disk), "ram_gib": str(ram)}, text=True, capture_output=True)
-                self.assertEqual(result.stdout, f"-y -n swap -L {size}g ubuntu-vg-1\n", result.stderr)
+                self.assertEqual(result.stdout, f"-l {size}g /swap.img\n/swap.img\n" if file else
+                                 f"-y -n swap -L {size}g ubuntu-vg-1\n/dev/ubuntu-vg-1/swap\n", result.stderr)
 
 
 class FirstBootTests(unittest.TestCase):
@@ -475,15 +505,16 @@ wait $two
 
     def test_a_name_with_the_word_incomplete_does_not_make_the_ready_screen_yellow(self):
         console = (STICK / "root/usr/local/lib/t3os/console").read_text() \
-            .replace("/etc/issue", "issue").replace("/usr/local/lib/t3os/release", "echo test")
+            .replace("/etc/issue.d", "issue.d").replace("/usr/local/lib/t3os/release", "echo test")
         rest = "ssh sam@incomplete-box (no Tailscale key on the stick: local network only)"
         for status, title in (
                 (f"ready: {rest}", "42m  READY "),
+                ("ready: ssh sam@box (Tailscale not joined: invalid key)", "43m  READY, BUT SOMETHING IS MISSING "),
                 (f"incomplete, desktop failed (see /var/lib/t3os/desktop.log): {rest}", "43m  READY, BUT SOMETHING IS MISSING "),
                 (f"dev tools incomplete (see /var/lib/t3os/tools.log): {rest}", "43m  READY, BUT SOMETHING IS MISSING ")):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 subprocess.run(["bash", "-c", console, "console", status], cwd=tmp, check=True)
-                self.assertIn(title, Path(tmp, "issue").read_text())
+                self.assertIn(title, Path(tmp, "issue.d/t3os.issue").read_text())
 
     def test_the_ping_says_only_that_an_install_finished(self):
         text = (STICK / "root/usr/local/sbin/t3os-firstboot").read_text()
@@ -510,6 +541,49 @@ wait $two
 
 
 class DevToolsTests(unittest.TestCase):
+    def test_a_tool_from_github_needs_a_release_tag(self):
+        tools = {  # its newest tag, the file of that release, and where the program is in it
+            "delta": ("0.1", "delta-0.1-x86_64-unknown-linux-musl.tar.gz", "delta-0.1-x86_64-unknown-linux-musl/delta"),
+            "lazygit": ("v0.2", "lazygit_0.2_Linux_x86_64.tar.gz", "lazygit"),
+            "fd": ("v0.3", "fd-v0.3-x86_64-unknown-linux-musl.tar.gz", "fd-v0.3-x86_64-unknown-linux-musl/fd"),
+            "rg": ("0.4", "ripgrep-0.4-x86_64-unknown-linux-musl.tar.gz", "ripgrep-0.4-x86_64-unknown-linux-musl/rg"),
+            "just": ("0.5", "just-0.5-x86_64-unknown-linux-musl.tar.gz", "just"),
+            "cloc": ("v0.6", "cloc-0.6.pl", None),
+            "hyperfine": ("v0.7", "hyperfine-v0.7-x86_64-unknown-linux-musl.tar.gz", "hyperfine-v0.7-x86_64-unknown-linux-musl/hyperfine")}
+        stubs = dict.fromkeys("git gh tig jq btop tmux fnm ffmpeg yt-dlp tokei go bun vp pnpm opencode ccusage npx".split(), "") | {
+            "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
+            # A lookup answers $ANSWER with the project and its tag. A download is a real file.
+            "curl": """for url; do :; done
+                case $url in
+                */releases/latest) p=${url#https://github.com/} p=${p%/releases/latest}
+                    printf "$ANSWER" "$p" "$(cat "$HOME/tags/${p#*/}")"; exit $STATUS ;;
+                esac
+                echo "$url" >>"$HOME/downloads"; cp "$HOME/files/${url##*/}" $3"""}
+        for status, answer, works in (("0", "https://github.com/%s/releases/tag/%s", True), ("0", "https://github.com/%s/releases", False),
+                                      ("35", "", False), ("56", "https://github.com/%s/releases/tag/%s", False)):
+            with self.subTest(curl=status, answer=answer), tempfile.TemporaryDirectory() as tmp:
+                for name, text in stubs.items():
+                    Path(tmp, name).write_text(f"#!/bin/bash\n{text}\n")
+                    Path(tmp, name).chmod(0o755)
+                for name in ("bash", "cat", "chmod", "cp", "install", "mkdir", "mktemp", "rm", "tar"):
+                    Path(tmp, name).symlink_to(shutil.which(name))
+                Path(tmp, "tags").mkdir()
+                Path(tmp, "files").mkdir()
+                Path(tmp, "downloads").touch()
+                for tool, (tag, file, inner) in tools.items():
+                    Path(tmp, "tags", {"rg": "ripgrep"}.get(tool, tool)).write_text(tag)
+                    Path(tmp, "program").write_text(f"This is {tool}")
+                    if inner:
+                        with tarfile.open(Path(tmp, "files", file), "w") as archive:
+                            archive.add(Path(tmp, "program"), inner)
+                    else:
+                        shutil.copy(Path(tmp, "program"), Path(tmp, "files", file))
+                result = subprocess.run(["bash", str(STICK / "install-linux-user.sh")], text=True, capture_output=True,
+                                        env={"HOME": tmp, "PATH": tmp, "STATUS": status, "ANSWER": answer})
+                installed = {path.name: path.read_text() for path in Path(tmp, ".local/bin").iterdir()}
+                self.assertEqual(installed, {tool: f"This is {tool}" for tool in tools} if works else {}, result.stderr)
+                self.assertEqual(len(Path(tmp, "downloads").read_text().split()), len(tools) if works else 0)
+
     def test_a_blocked_website_costs_only_its_own_tool(self):
         stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux ffmpeg cloc tokei just hyperfine go vp pnpm npx".split(), "") | {
             "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
@@ -531,6 +605,41 @@ class DevToolsTests(unittest.TestCase):
         missing = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("  MISS")]
         self.assertEqual(missing, ["fnm", "yt-dlp"], result.stdout + result.stderr)
 
+    def test_half_of_an_installer_does_not_run(self):
+        stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux ffmpeg yt-dlp cloc tokei just hyperfine go npx ccusage".split(), "") | {
+            "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
+            # The first half of each installer already puts the program in its place.
+            "curl": """case "$*" in *fnm*) t=fnm ;; *bun*) t=bun ;; *vite*) t=vp ;; *pnpm*) t=pnpm ;; *) t=opencode ;; esac
+                echo "echo $t \\$* >>~/ran; echo >~/.local/bin/$t; chmod +x ~/.local/bin/$t"
+                exit $STATUS"""}
+        for status, code, ran in (("18", 1, ""), ("0", 0, "fnm --install-dir {}/.local/bin --skip-shell\nbun\nvp\npnpm\nopencode\n")):
+            with self.subTest(curl=status), tempfile.TemporaryDirectory() as tmp:
+                for name, text in stubs.items():
+                    Path(tmp, name).write_text(f"#!/bin/sh\n{text}\n")
+                    Path(tmp, name).chmod(0o755)
+                for name in ("bash", "cat", "chmod", "env", "mkdir", "mktemp", "rm", "sh"):
+                    Path(tmp, name).symlink_to(shutil.which(name))
+                Path(tmp, "ran").touch()
+                result = subprocess.run(["bash", str(STICK / "install-linux-user.sh")], text=True, capture_output=True,
+                                        env={"HOME": tmp, "PATH": tmp, "STATUS": status})
+                self.assertEqual(Path(tmp, "ran").read_text(), ran.format(tmp), result.stdout + result.stderr)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_half_of_an_installer_does_not_run_in_first_boot(self):
+        text = (STICK / "root/usr/local/sbin/t3os-firstboot").read_text()
+        tools = "try_tool_install() {" + text.split("\ntry_tool_install() {", 1)[1].split("\n# The agent screen:", 1)[0]
+        # as_user runs its commands in the same way, but as the user.
+        script = """as_user() { bash -c "set -o pipefail; $1"; }\none_apt() { :; }\nsleep() { :; }\n""" + tools + "\ntools"
+        for status, ran in (("18", ""), ("0", "https://vite.plus\nhttps://astral.sh/uv/install.sh\n")):
+            with self.subTest(curl=status), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "curl").write_text('#!/bin/sh\necho "echo $2 >>ran"\nexit $STATUS\n')
+                Path(tmp, "curl").chmod(0o755)
+                for name in ("bash", "sh"):
+                    Path(tmp, name).symlink_to(shutil.which(name))
+                Path(tmp, "ran").touch()
+                subprocess.run(["bash", "-c", script], cwd=tmp, env={"PATH": tmp, "STATUS": status}, capture_output=True)
+                self.assertEqual(Path(tmp, "ran").read_text(), ran)
+
     def test_a_failed_playwright_chromium_download_fails_verification(self):
         stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux fnm ffmpeg yt-dlp cloc tokei just curl hyperfine go vp pnpm opencode".split(), "") | {
             "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
@@ -549,3 +658,48 @@ class DevToolsTests(unittest.TestCase):
         missing = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("  MISS")]
         self.assertEqual(missing, ["playwright-chromium"], result.stdout + result.stderr)
         self.assertNotIn("All common tools present.", result.stdout)
+
+
+class AgentUpdateTests(unittest.TestCase):
+    def update(self, *tools, codex=".codex/packages/standalone/releases/1/bin/codex",
+               removed=False):
+        """Runs the hourly job with stand-ins for these tools. Returns its result and their calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, log = Path(tmp, ".local/bin"), Path(tmp, "log")
+            bin_dir.mkdir(parents=True)
+            for name in (*tools, "curl"):
+                script = f'#!/bin/sh\necho "{name} $*" >>{log}\n'
+                if name == "curl":
+                    script += f"echo 'echo installer $CODEX_NON_INTERACTIVE >>{log}'\n"
+                file = Path(tmp, codex) if name == "codex" else Path(bin_dir, name)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(script)
+                file.chmod(0o755)
+                if name == "codex":
+                    Path(bin_dir, name).symlink_to(file)
+                    if removed:
+                        file.unlink()
+            result = subprocess.run(["bash", str(STICK / "root/usr/local/bin/t3os-update-agents")],
+                                    env={"HOME": tmp}, text=True, capture_output=True)
+            return result, log.read_text().splitlines()
+
+    def test_the_hourly_update_leaves_the_codex_server_alone(self):
+        result, calls = self.update("codex", "claude")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["curl -fsSL https://chatgpt.com/codex/install.sh", "installer 1",
+                                 "claude install latest", "codex --version", "claude --version"])
+
+    def test_a_codex_from_npm_updates_itself(self):
+        result, calls = self.update("codex", "claude", codex=".local/lib/node_modules/@openai/codex/bin/codex.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["codex update", "claude install latest", "codex --version", "claude --version"])
+
+    def test_the_hourly_update_does_not_bring_back_a_removed_codex(self):
+        result, calls = self.update("claude")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(calls, ["claude install latest", "claude --version"])
+
+    def test_the_hourly_update_does_not_bring_back_a_codex_whose_link_is_left(self):
+        result, calls = self.update("codex", "claude", removed=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(calls, ["claude install latest", "claude --version"])

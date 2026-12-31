@@ -18,7 +18,8 @@ the file is by-key/<key>.<N>, which agent-shell.sh does not read.
 
   t3os-space daemon      run the daemon (the user service does this)
   t3os-space list        live spaces: N, display, VNC port, label
-  t3os-space view N      show space N full screen, view only (F8 to take over)
+  t3os-space view N      show space N full screen, view only. To take over: F8, Options,
+                         Input, turn off "View only", OK
   t3os-space menu        openbox pipe menu: live spaces, Chrome, a terminal
   t3os-space hold        create a space and keep it until Ctrl+C (testing)
 """
@@ -35,12 +36,13 @@ import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
 import time
 from html import escape
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISSOCK
 
 DIR = "/tmp/t3os-spaces"
 SOCK = f"{DIR}/ctl.sock"
@@ -66,22 +68,31 @@ def port(n: int) -> int:
     return 5910 + n
 
 
-def tailscale_serve(*args: str) -> str:
-    # The screen still works over SSH if Tailscale is missing or does not answer.
-    with contextlib.suppress(FileNotFoundError, subprocess.TimeoutExpired):
-        return subprocess.run(["tailscale", "serve", *args], capture_output=True, text=True, timeout=5).stdout
-    return ""
+def tailscale(*args: str) -> str:
+    # With errors="replace", odd output does not make a command that worked look like one that failed.
+    return subprocess.run(["tailscale", *args], capture_output=True, text=True, errors="replace",
+                          timeout=5, check=True).stdout
 
 
-def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None) -> None:
-    """Starts argv on space n's display, inside its slice. Only the agent's apps have a `unit`."""
+def forwards() -> dict:
+    """The forwards of `tailscale serve`, by port."""
+    # While Tailscale starts or is off, it can answer that there are none.
+    if json.loads(tailscale("status", "--json", "--peers=false"))["BackendState"] != "Running":
+        raise ConnectionError
+    return (json.loads(tailscale("serve", "status", "--json")) or {}).get("TCP") or {}
+
+
+def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None,
+             options: tuple[str, ...] = ()) -> None:
+    """Starts argv on space n's display, inside its slice. Only the agent's apps have a `unit`.
+    `options` go to systemd-run."""
     # By default systemd replaces ${VAR} in argv before the program sees it. It also stops
     # an app when its first process ends, and `code .` and `app &` go on without that one.
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
                     f"--slice=t3os-space-{n}.slice", "-E", f"DISPLAY={display(n)}",
                     *([f"--working-directory={cwd}"] if cwd else []),
                     *([f"--unit={unit}", "--property=ExitType=cgroup"] if unit else []),
-                    "--", *argv], check=True)
+                    *options, "--", *argv], check=True)
 
 
 def des(key: bytes, data: bytes, encrypt: bool) -> bytes:
@@ -129,7 +140,9 @@ def watch(vnc_port: int) -> None:
         conn.sendall(des(password, read(16), encrypt=True))
         if any(read(4)):
             raise ValueError(f"wrong VNC password for port {vnc_port}")
-        conn.sendall(b"\x01")  # share the screen with other viewers
+        # Share the screen and accept size changes (SetEncodings, DesktopSize).
+        # Otherwise Xvnc drops this viewer on xrandr and slows to one frame a second.
+        conn.sendall(b"\x01" + struct.pack(">BxHi", 2, 1, -223))
         with contextlib.suppress(ConnectionError):
             while conn.recv(65536):
                 pass
@@ -273,22 +286,47 @@ def x_runs(n: int) -> bool:
     return listens(n) and os.path.exists(x_socket(n))
 
 
+def x_file_blocks(path: str) -> bool:
+    """An X server uses this socket file, or it is something that we must not delete. A killed
+    X server leaves its file. That one goes, because start() waits for the file of the new server."""
+    try:
+        st = os.lstat(path)
+        # An ordinary file refuses a connection too.
+        if S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(2)
+                probe.connect(path)
+    except FileNotFoundError:
+        return False
+    except ConnectionRefusedError:
+        with contextlib.suppress(OSError):  # then this number stays in use, and create() takes another
+            os.remove(path)
+        return os.path.lexists(path)
+    except OSError:  # it runs, but does not answer
+        pass
+    return True
+
+
 def taken(n: int) -> bool:
     """Something else uses n: an X server, a program on its port, an agent that outlived the
     last screen n, whose apps would open here, or files of that screen that nobody can delete."""
     path = x_socket(n)
-    if listens(n) or os.path.exists(path) or on_display(n, kept=True):
+    if listens(n) or on_display(n, kept=True):
         return True
-    # An X server with its own /tmp can still hold the display's abstract socket.
-    # Try the name without connecting to the other screen.
-    if sys.platform == "linux":
-        with socket.socket(socket.AF_UNIX) as probe:
+    with socket.socket(socket.AF_UNIX) as probe:
+        # An X server with its own /tmp can still hold the display's abstract socket.
+        # Try the name without connecting to the other screen.
+        if sys.platform == "linux":
             try:
                 probe.bind("\0" + path)
             except OSError as e:
                 if e.errno == errno.EADDRINUSE:
                     return True
                 raise
+        # An X server takes that name before it makes its socket file. So while the probe has
+        # the name, the file cannot be of a server that is just starting.
+        if x_file_blocks(path):
+            return True
     # destroy leaves files when Chrome still writes its profile.
     shutil.rmtree(f"{HOME}/.cache/t3os/spaces/{n}", ignore_errors=True)
     return os.path.exists(f"{HOME}/.cache/t3os/spaces/{n}")
@@ -300,8 +338,7 @@ class Spaces:
         self.free = dict.fromkeys(range(1, MAX + 1))  # in the order they became free
         self.keys: dict[int, str] = {}  # n -> agent session key
         self.lock = threading.Lock()
-        self.shared: set[int] = set()  # the tailnet can reach these
-        self.sharing = threading.Lock()  # of two `tailscale serve` at once, one fails
+        self.changed = threading.Event()  # a screen opened or closed
         self.waiting: dict[int, threading.Event] = {}  # n -> ends the wait. The oldest is first
 
     def create(self, label: str, key: str = "") -> int:
@@ -316,28 +353,37 @@ class Spaces:
         except Exception:
             self.destroy(n)  # stops what did start, and frees the number
             raise
+        self.changed.set()
         return n
 
     def start(self, n: int, key: str) -> None:
-        """Starts the X server and the desktop of screen n, and shares it."""
+        """Starts the X server and the desktop of screen n."""
         # google-chrome looks for this folder and puts the profile of the screen in it.
-        os.makedirs(f"{HOME}/.cache/t3os/spaces/{n}", mode=0o700)
+        folder = f"{HOME}/.cache/t3os/spaces/{n}"
+        os.makedirs(folder, mode=0o700)
+        os.makedirs(f"{folder}/chrome/Default")
+        # When two Chromes download a file with the same name into one folder, and the second starts
+        # before the first ends, only one file is left. So each screen has its own folder.
+        with open(f"{folder}/chrome/Default/Preferences", "w") as f:
+            json.dump({"download": {"default_directory": f"{HOME}/Downloads/screen-{n}"}}, f)
         gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
+        x_unit = f"t3os-space-{n}-x-{os.urandom(4).hex()}.service"
         in_space(n, "Xvnc", display(n), "-geometry", "1440x900", "-depth", "24", "-localhost",
                  "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
                  "-PasswordFile", f"{HOME}/.config/t3os/vncpasswd", "-AlwaysShared",
                  "-AcceptSetDesktopSize=0",  # a viewer must not change the size under the agent
                  "-desktop", f"{os.uname().nodename} space {n}",
-                 *(["-rendernode", gpu[0]] if gpu else []))
+                 *(["-rendernode", gpu[0]] if gpu else []), options=(f"--unit={x_unit}",))
         for _ in range(100):
             if os.path.exists(x_socket(n)):
                 break
             time.sleep(0.1)
         threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
-        in_space(n, "openbox", "--config-file", "/etc/xdg/t3os/openbox-rc.xml")
-        in_space(n, "/usr/local/lib/t3os/panel", "agent")
-        self.shared.add(n)
-        self.share()
+        # systemd stops units in the reverse order. Without this, the X server can go first, and
+        # then these two fail.
+        after_x = (f"--property=After={x_unit}",)
+        in_space(n, "openbox", "--config-file", "/etc/xdg/t3os/openbox-rc.xml", options=after_x)
+        in_space(n, "/usr/local/lib/t3os/panel", "agent", options=after_x)
         if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
             with self.lock:  # another screen of the session can open or close now
                 self.keys[n] = key
@@ -346,19 +392,66 @@ class Spaces:
                     f.write(display(n) + "\n")
                 os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
 
-    def share(self) -> None:
-        """Makes `tailscale serve` match the open screens. The next call repeats what fails."""
-        with self.sharing:
-            status = tailscale_serve("status", "--json")
-            if not status:
-                return
-            ports = (json.loads(status) or {}).get("TCP") or {}
-            for n in range(1, MAX + 1):
-                on = ports.get(str(port(n)), {}).get("TCPForward") == f"localhost:{port(n)}"
-                if n in self.shared and not on:
-                    tailscale_serve("--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}")
-                elif on and n not in self.shared and not listens(n):  # else the user shares a program
-                    tailscale_serve(f"--tcp={port(n)}", "off")
+    def keep_shared(self) -> None:
+        """Runs share() after each change. Only this thread does, because of two `tailscale serve`
+        at once, one fails. No agent waits for it, because each command can take 5 seconds.
+
+        Another program can run `tailscale serve` too, and Tailscale can hang, or start after
+        this daemon. So this tries again after 1, 2, 4 ... seconds, and then every minute."""
+        pause, failed = 1, {}
+        while True:
+            self.changed.clear()
+            errors = {}
+            try:
+                self.share(errors)
+            except FileNotFoundError:  # a PC without Tailscale is fine. Its screens work over SSH
+                pass
+            except Exception as e:  # nothing else would start this thread again
+                errors["all"] = e
+            before, failed = failed, {}
+            for what, e in errors.items():
+                failed[what] = [type(e).__name__, *getattr(e, "cmd", [])]  # its text can have private names
+                if failed[what] != before.get(what):
+                    print(f"Tailscale forwards, {what}:", *failed[what], file=sys.stderr, flush=True)
+                    pause = 1
+            woken = self.changed.wait(pause if failed else None)
+            pause = 1 if woken else min(2 * pause, 60)
+
+    def share(self, errors: dict[str, Exception]) -> None:
+        """Makes `tailscale serve` match the open screens. Adds the error of each screen to `errors`.
+
+        Tailscale lets one forward replace another without a question. So this never touches
+        a port that something else forwards, and removes only the forwards that it recorded.
+        The records are on the disk, because Tailscale keeps its forwards after a restart."""
+        records = f"{HOME}/.local/state/t3os/forwards"
+        ports = None
+        for n in range(1, MAX + 1):
+            record = f"{records}/{port(n)}"
+            if n not in self.live and not os.path.exists(record):
+                continue
+            if ports is None:  # again after each change, because the user can make forwards too
+                ports = forwards()
+            forward = ports.get(str(port(n)))
+            same = forward == {"TCPForward": f"localhost:{port(n)}"}
+            try:
+                if n in self.live and forward is None:
+                    ports = None
+                    os.makedirs(records, exist_ok=True)
+                    with open(record, "w") as f:  # first, because the daemon can stop in between
+                        # And the power, with the forward already on its disk. XFS keeps the name too.
+                        os.fsync(f.fileno())
+                    tailscale("serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}")
+                elif os.path.exists(record) and not (n in self.live and same):
+                    ports = None
+                    if same:  # else the forward is gone, or somebody replaced it
+                        tailscale("serve", f"--tcp={port(n)}", "off")
+                    os.remove(record)
+            except Exception as e:
+                errors[f"space {n}"] = e
+                # After a timeout, Tailscale can still make the forward.
+                if forward is None and not isinstance(e, subprocess.TimeoutExpired):
+                    with contextlib.suppress(OSError):
+                        os.remove(record)
 
     def destroy(self, n: int) -> None:
         # New shell commands of the session stop using the screen. A newer screen
@@ -371,14 +464,13 @@ class Spaces:
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
         subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
-        self.shared.discard(n)
-        self.share()
         shutil.rmtree(f"{HOME}/.cache/t3os/spaces/{n}", ignore_errors=True)
         if os.path.exists(x_socket(n)):
             os.remove(x_socket(n))
         with self.lock:
             self.live.pop(n, None)
             self.free[n] = None  # last in line, because a script can still have this DISPLAY
+        self.changed.set()
 
     def release(self, n: int) -> None:
         """The connection of screen n ended. T3 Code ends an agent after Stop, and after 2
@@ -469,7 +561,8 @@ def own_dir() -> None:
     except FileNotFoundError:
         sys.exit(f"no {DIR}: the screen service is not running")
     if not S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        sys.exit(f"{DIR} does not belong to this user. Remove it: sudo rm -rf {DIR}")
+        sys.exit(f"{DIR} does not belong to this user. The open screens of user ID {st.st_uid} can be in it. "
+                 "Ask before you delete it")
 
 
 def daemon() -> None:
@@ -486,10 +579,10 @@ def daemon() -> None:
         os.remove(path)
     subprocess.run(["systemctl", "--user", "stop", "t3os-space-*.slice"], capture_output=True)
     shutil.rmtree(f"{HOME}/.cache/t3os/spaces", ignore_errors=True)  # their Chrome profiles
-    SPACES.share()
     if os.path.exists(SOCK):
         os.remove(SOCK)
     threading.Thread(target=keep_awake, args=(MAIN_PORT, True), daemon=True).start()
+    threading.Thread(target=SPACES.keep_shared, daemon=True).start()
     with Server(SOCK, Session) as server:
         os.chmod(SOCK, 0o600)
         server.serve_forever()
@@ -531,7 +624,7 @@ def main() -> None:
                     f"<command>{command}</command></action></item>")
         try:
             screens = [item(f"{n}  {label}", f"t3os-space view {n}") for n, label in live().items()]
-        except OSError:  # the daemon is not running. The rest of the menu still works.
+        except (OSError, SystemExit):  # the daemon is not running. The rest of the menu still works.
             screens = []
         print("<openbox_pipe_menu>", '<separator label="Agent screens"/>',
               *(screens or ['<item label="None right now"/>']), "<separator/>",
